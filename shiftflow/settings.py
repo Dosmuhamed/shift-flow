@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QSettings, Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel,
-                               QPushButton, QSlider, QVBoxLayout)
+from PySide6.QtCore import QRectF, QSettings, Qt, Signal
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel,
+                               QPushButton, QSlider, QVBoxLayout, QWidget)
 
-from . import __version__
+from . import __version__, theme
 from .util import CONFIG
-from .window import GlassWindow
+from .window import AppWindow
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -104,76 +105,68 @@ OUTPUTS = [("next", "Next to the original"), ("folder", "In a “ShiftFlow” su
 DPIS = [(150, "150 dpi · small"), (200, "200 dpi · balanced"), (300, "300 dpi · print")]
 
 
-class SettingsWindow(GlassWindow):
+class SettingsWindow(AppWindow):
     changed = Signal()
 
     def __init__(self, settings: Settings):
-        super().__init__("Settings", size=(520, 470))
+        super().__init__("Settings", size=(520, 340))
         self.s = settings
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(12)
-        r = 0
+        self.body.setSpacing(14)
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(12)
+        form.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
 
         def combo(options, current):
             c = QComboBox()
             for v, label in options:
                 c.addItem(label, v)
-            idx = max(0, [v for v, _ in options].index(current) if current in [v for v, _ in options] else 0)
-            c.setCurrentIndex(idx)
+            vals = [v for v, _ in options]
+            c.setCurrentIndex(vals.index(current) if current in vals else 0)
             return c
 
-        grid.addWidget(QLabel("Open the menu with"), r, 0)
         self.trigger = combo(TRIGGERS, self.s.get("trigger"))
         self.trigger.currentIndexChanged.connect(lambda _: self._save("trigger", self.trigger.currentData()))
-        grid.addWidget(self.trigger, r, 1)
-        r += 1
-        hint = QLabel("…pressed while you’re dragging a file")
+        form.addRow("Open the menu with:", self.trigger)
+        hint = QLabel("while you’re dragging a file")
         hint.setObjectName("dim")
-        grid.addWidget(hint, r, 1)
-        r += 1
+        form.addRow("", hint)
 
-        grid.addWidget(QLabel("Save results"), r, 0)
         self.output = combo(OUTPUTS, self.s.get("output"))
         self.output.currentIndexChanged.connect(lambda _: self._save("output", self.output.currentData()))
-        grid.addWidget(self.output, r, 1)
-        r += 1
+        form.addRow("Save results:", self.output)
 
-        grid.addWidget(QLabel("JPG / WebP quality"), r, 0)
-        row = QHBoxLayout()
+        qrow = QHBoxLayout()
         self.q = QSlider(Qt.Horizontal)
         self.q.setRange(60, 100)
         self.q.setValue(self.s.get("jpg_quality"))
+        self.q.setMinimumWidth(180)
         self.qv = QLabel(str(self.q.value()))
         self.qv.setObjectName("dim")
         self.qv.setFixedWidth(30)
         self.q.valueChanged.connect(lambda v: (self.qv.setText(str(v)), self._save("jpg_quality", v)))
-        row.addWidget(self.q)
-        row.addWidget(self.qv)
-        grid.addLayout(row, r, 1)
-        r += 1
+        qrow.addWidget(self.q)
+        qrow.addWidget(self.qv)
+        form.addRow("JPG / WebP quality:", qrow)
 
-        grid.addWidget(QLabel("PDF → image resolution"), r, 0)
         self.dpi = combo(DPIS, self.s.get("pdf_dpi"))
         self.dpi.currentIndexChanged.connect(lambda _: self._save("pdf_dpi", self.dpi.currentData()))
-        grid.addWidget(self.dpi, r, 1)
-        r += 1
+        form.addRow("PDF to image:", self.dpi)
 
         if IS_WIN or IS_MAC or IS_LINUX:
             self.auto = QCheckBox("Start ShiftFlow with Windows" if IS_WIN else "Open ShiftFlow at login")
             self.auto.setChecked(autostart_enabled())
             self.auto.toggled.connect(set_autostart)
-            grid.addWidget(self.auto, r, 1)
-            r += 1
+            form.addRow("", self.auto)
         if IS_MAC:
             from . import platform_mac
             if not platform_mac.has_screen_recording():
                 glass_btn = QPushButton("Enable full liquid glass…")
                 glass_btn.setToolTip("Lets the glass refract the windows behind it (Screen Recording permission)")
                 glass_btn.clicked.connect(platform_mac.request_screen_recording)
-                grid.addWidget(glass_btn, r, 1)
-                r += 1
-        self.body.addLayout(grid)
+                form.addRow("", glass_btn)
+        self.body.addLayout(form)
         self.body.addStretch(1)
         about = QLabel(f"ShiftFlow {__version__}  ·  originals are never modified")
         about.setObjectName("dim")
@@ -181,7 +174,7 @@ class SettingsWindow(GlassWindow):
         foot.addWidget(about)
         foot.addStretch(1)
         done = QPushButton("Done")
-        done.setObjectName("primary")
+        done.setDefault(True)
         done.clicked.connect(self.close)
         foot.addWidget(done)
         self.body.addLayout(foot)
@@ -191,34 +184,55 @@ class SettingsWindow(GlassWindow):
         self.changed.emit()
 
 
-class WelcomeWindow(GlassWindow):
+class StepBadge(QWidget):
+    """A small accent-coloured circle with a step number."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.text = text
+        self.setFixedSize(30, 30)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(theme.accent())
+        p.drawEllipse(QRectF(self.rect()).adjusted(1, 1, -1, -1))
+        f = self.font()
+        f.setPixelSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(QRectF(self.rect()), Qt.AlignCenter, self.text)
+
+
+class WelcomeWindow(AppWindow):
     def __init__(self, settings: Settings, trigger_label: str = "Shift"):
-        super().__init__("Welcome to ShiftFlow", size=(560, 430))
+        super().__init__("Welcome to ShiftFlow", size=(500, 400))
         self.s = settings
+        self.body.setSpacing(18)
+        title = QLabel("Convert and edit files by dragging them")
+        title.setObjectName("big")
+        self.body.addWidget(title)
         steps = [
             ("1", "Start dragging any file", "in Finder or on the desktop" if IS_MAC else
              "in your file manager (Thunar, Nautilus…)" if IS_LINUX else "in File Explorer or on the desktop"),
-            ("2", f"Press {trigger_label}", "the glass menu opens right under your cursor"),
+            ("2", f"Press {trigger_label}", "the menu opens right under your cursor"),
             ("3", "Drop it on a slice", "the result is saved next to the original"),
-            ("⇄", f"Tap {trigger_label} again", "to switch between Convert and Tools"),
+            ("4", f"Tap {trigger_label} again", "to switch between Convert and Tools"),
         ]
         for n, head, sub in steps:
             row = QHBoxLayout()
-            badge = QLabel(n)
-            badge.setAlignment(Qt.AlignCenter)
-            badge.setFixedSize(34, 34)
-            badge.setStyleSheet("background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #5ac8ff, stop:1 #2f7bff);"
-                                "border-radius: 17px; font-weight: 700; font-size: 12pt;")
-            row.addWidget(badge)
+            row.setSpacing(12)
+            row.addWidget(StepBadge(n))
             col = QVBoxLayout()
-            col.setSpacing(0)
+            col.setSpacing(1)
             h = QLabel(head)
-            h.setStyleSheet("font-size: 12pt; font-weight: 600;")
+            h.setObjectName("title")
             d = QLabel(sub)
             d.setObjectName("dim")
             col.addWidget(h)
             col.addWidget(d)
-            row.addSpacing(8)
             row.addLayout(col, 1)
             self.body.addLayout(row)
         self.body.addStretch(1)
@@ -247,8 +261,8 @@ class WelcomeWindow(GlassWindow):
             self.auto.setChecked(True)
             foot.addWidget(self.auto)
         foot.addStretch(1)
-        ok = QPushButton("Got it")
-        ok.setObjectName("primary")
+        ok = QPushButton("Get Started")
+        ok.setDefault(True)
         ok.clicked.connect(self._done)
         foot.addWidget(ok)
         self.body.addLayout(foot)

@@ -14,7 +14,7 @@ from PySide6.QtGui import (QAction, QColor, QCursor, QGuiApplication, QIcon, QPa
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon, QWidget
 
-from . import __version__, convert, glass, imaging, report, tools
+from . import __version__, convert, glass, imaging, report, theme, tools
 from .radial import Item, RadialMenu
 from .settings import Settings, SettingsWindow, WelcomeWindow, TRIGGERS
 from .toasts import ToastStack
@@ -144,7 +144,7 @@ class ShiftFlowApp(QObject):
                                         lambda: self.menu.got_drag, self)
         self.watcher.set_key(self.settings.get("trigger"))
         self.watcher.show_menu.connect(lambda pos: self.menu.popup(pos))
-        self.watcher.toggle_ring.connect(self.menu.next_ring)
+        self.watcher.toggle_ring.connect(self._shift_flip)
         self.watcher.hide_menu.connect(self.menu.close_menu)
         self.watcher.start()
 
@@ -159,7 +159,6 @@ class ShiftFlowApp(QObject):
         self.tray = QSystemTrayIcon(make_tray_icon(), self)
         self.tray.setToolTip(f"{APP_NAME} — press {self.trigger_label()} while dragging a file")
         m = QMenu()
-        m.setStyleSheet(glass.QSS)
         self.act_enabled = QAction("Enabled", m, checkable=True, checked=True)
         self.act_enabled.toggled.connect(lambda on: setattr(self.watcher, "enabled", on))
         m.addAction(self.act_enabled)
@@ -173,6 +172,10 @@ class ShiftFlowApp(QObject):
         self.tray.setContextMenu(m)
         self.tray.activated.connect(self._tray_click)
         self.tray.show()
+
+    def _shift_flip(self):
+        print("ring flip: trigger key", flush=True)   # logged so a stray flip can be traced in log.txt
+        self.menu.next_ring()
 
     def trigger_label(self) -> str:
         return dict(TRIGGERS).get(self.settings.get("trigger"), "Shift")
@@ -449,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     qapp = ShiftFlowQApplication(argv)
     if IS_MAC:
         mac_setup(qapp)
+    theme.install(qapp)
     qapp.setApplicationName(APP_NAME)
     qapp.setApplicationVersion(VERSION)
     qapp.setQuitOnLastWindowClosed(False)

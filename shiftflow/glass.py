@@ -49,7 +49,9 @@ def blur_pixmap(pm: QPixmap, radius: int = 18) -> QPixmap:
     small = pm.scaled(max(1, w // f), max(1, h // f), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
     small = small.scaled(max(1, w // (f * 2)), max(1, h // (f * 2)), Qt.IgnoreAspectRatio,
                          Qt.SmoothTransformation)
-    return small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    out = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    return out
 
 
 def paint_glass(p: QPainter, path: QPainterPath, backdrop: QPixmap | None = None,
@@ -286,13 +288,14 @@ class _LiquidJob(QRunnable):
             traceback.print_exc()
 
 
-def grab_screen(x: int, y: int, w: int, h: int, below_window: int = 0):
-    """Screen pixels under a rect (logical coords) as a PIL image of size w×h.
+def grab_screen(x: int, y: int, w: int, h: int, below_window: int = 0, native: bool = False):
+    """Screen pixels under a rect (logical coords) as a PIL image of size w×h
+    (native=True on macOS: the display's real resolution, e.g. 2w×2h on Retina).
     macOS: native capture that leaves out the drag picture (and `below_window` and above)."""
     if sys.platform == "darwin":
         from . import platform_mac
         if platform_mac.OK:
-            im = platform_mac.capture(x, y, w, h, below_window)
+            im = platform_mac.capture(x, y, w, h, below_window, native)
             if im is not None:
                 return im
     from PySide6.QtCore import QPoint

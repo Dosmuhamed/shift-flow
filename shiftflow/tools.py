@@ -11,6 +11,7 @@ from typing import Callable
 
 from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl
+import dataclasses
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QImage, QKeySequence,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QFrame,
@@ -18,19 +19,20 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox,
                                QPushButton, QSlider, QSpinBox, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from . import imaging
+from . import imaging, theme
 from .util import ui_family
 from .convert import open_image, open_preview
 from .glass import pil_from_qimage, qimage_from_pil
+from .jobs import LatestWorker
 from .util import file_size, human_size, sibling
-from .window import GlassWindow, ImageView
+from .window import AppWindow, ImageView, LivePreview
 
 Notify = Callable[..., None]
 
 
 # ---------------------------------------------------------------- small widgets
 def section(text: str) -> QLabel:
-    l = QLabel(text.upper())
+    l = QLabel(text)
     l.setObjectName("section")
     return l
 
@@ -43,16 +45,20 @@ def slider(lo: int, hi: int, val: int) -> QSlider:
 
 
 def toggle_row(labels: list[str], checked: int = 0) -> tuple[QHBoxLayout, QButtonGroup]:
+    """A segmented control (one cell selected at a time) in a layout, plus its button group."""
     row = QHBoxLayout()
-    row.setSpacing(6)
+    row.setSpacing(0)
     grp = QButtonGroup(row)
     grp.setExclusive(True)
+    cells = []
     for i, t in enumerate(labels):
-        b = QPushButton(t)
-        b.setCheckable(True)
+        b = theme.SegButton(t)
         b.setChecked(i == checked)
         grp.addButton(b, i)
         row.addWidget(b)
+        cells.append(b)
+    theme.SegButton.link(cells)
+    row.addSpacing(10)
     row.addStretch(1)
     return row, grp
 
@@ -73,7 +79,33 @@ def dims_text(w: int, h: int) -> str:
     return f"{w} × {h}"
 
 
-class ToolWindow(GlassWindow):
+class PixFrame(QLabel):
+    """A fixed-size picture slot with rounded corners and a hairline border."""
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect())
+        pm = self.pixmap()
+        p.setClipPath(theme.rounded_clip(r, 8))
+        p.fillRect(r, theme.fg(16))
+        if pm is not None and not pm.isNull():
+            p.drawPixmap(QPointF(0, 0), pm)
+        p.setClipping(False)
+        p.setPen(QPen(theme.hairline(), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+
+class _Subtitle:
+    def __init__(self, win: AppWindow):
+        self.win = win
+
+    def setText(self, text: str) -> None:
+        self.win.set_subtitle(text)
+
+
+class ToolWindow(AppWindow):
     tool_name = ""
 
     def __init__(self, title: str, paths, notify: Notify, size=(820, 680)):
@@ -84,12 +116,12 @@ class ToolWindow(GlassWindow):
         self.submit = None   # set by the app: run work in the background with a spinner
         if len(self.paths) == 1:
             sub = f"{self.path.name}  ·  {human_size(file_size(self.path))}"
+            self.setWindowFilePath(str(self.path))
         else:
             total = sum(file_size(p) for p in self.paths)
             sub = f"{len(self.paths)} files  ·  {human_size(total)}"
-        self.subtitle = QLabel(sub)
-        self.subtitle.setObjectName("dim")
-        self.body.addWidget(self.subtitle)
+        self.subtitle = _Subtitle(self)       # title-bar subtitle; keeps the old `.setText()` API
+        self.subtitle.setText(sub)
         QShortcut(QKeySequence(Qt.Key_Return), self, activated=self._enter)
         QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._enter)
         self.primary_btn: QPushButton | None = None
@@ -116,7 +148,7 @@ class ToolWindow(GlassWindow):
         cancel.clicked.connect(self.close)
         row.addWidget(cancel)
         ok = QPushButton(primary_text)
-        ok.setObjectName("primary")
+        ok.setDefault(True)               # the accent-coloured default button
         ok.clicked.connect(on_primary)
         row.addWidget(ok)
         self.primary_btn = ok
@@ -245,7 +277,7 @@ class CropView(ImageView):
         hole = QPainterPath()
         hole.addRect(r)
         p.fillPath(shade.subtracted(hole), QColor(0, 0, 0, 140))
-        p.setPen(QPen(QColor(255, 255, 255, 230), 1.5))
+        p.setPen(QPen(QColor(255, 255, 255, 235), 1.5))
         p.drawRect(r)
         p.setPen(QPen(QColor(255, 255, 255, 70), 1))
         for i in (1, 2):  # rule of thirds
@@ -253,10 +285,11 @@ class CropView(ImageView):
             y = r.top() + r.height() * i / 3
             p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
             p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ff6a4d"))
+        p.setBrush(QColor(255, 255, 255))
+        p.setPen(QPen(QColor(0, 0, 0, 70), 1))
         for pt in (r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()):
             p.drawEllipse(pt, 5.5, 5.5)
+        p.setPen(Qt.NoPen)
         # live output size badge
         txt = dims_text(round(self.sel.width() * self.k), round(self.sel.height() * self.k))
         f = QFont(ui_family(False))
@@ -297,7 +330,7 @@ class CropWindow(ToolWindow):
         self.body.addWidget(section("Aspect ratio"))
         row, self.grp = toggle_row([n for n, _ in self.RATIOS])
         self.grp.idClicked.connect(self._ratio)
-        for txt, d in (("⟲", -90), ("⟳", 90)):
+        for txt, d in (("Rotate left", -90), ("Rotate right", 90)):
             b = QPushButton(txt)
             b.setToolTip("Rotate 90°")
             b.clicked.connect(lambda _=False, d=d: self._rotate(d))
@@ -426,16 +459,14 @@ class AddBgWindow(ToolWindow):
     ASPECTS = ["Auto", "1:1", "4:3", "16:9", "9:16", "4:5"]
 
     def __init__(self, path, notify):
-        super().__init__("Add BG", path, notify, size=(880, 780))
-        self.small = open_preview(path, 760)
+        super().__init__("Add BG", path, notify, size=(900, 800))
+        self.src = open_preview(path, 1600)
         with Image.open(path) as im:
             self.full_w = max(im.size) if im.getexif().get(0x0112, 1) in (5, 6, 7, 8) else im.width
             self.full_size = im.size
         self.colors = PRESETS[0][1]
 
-        self.preview = QLabel()
-        self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumSize(360, 300)
+        self.preview = LivePreview()
         self.body.addWidget(self.preview, 1)
         self.out_label = QLabel()
         self.out_label.setObjectName("dim")
@@ -448,20 +479,17 @@ class AddBgWindow(ToolWindow):
         self.sw_grp = QButtonGroup(self)
         items = [("g", c) for _, c in PRESETS] + [("s", [c]) for c in SOLIDS]
         for i, (_, cols) in enumerate(items):
-            b = QPushButton()
-            b.setObjectName("swatch")
-            b.setCheckable(True)
-            b.setStyleSheet(self._swatch_css(cols))
+            b = theme.Swatch(cols)
             b.setChecked(i == 0)
             b.setToolTip(PRESETS[i][0] if i < len(PRESETS) else cols[0])
             b.clicked.connect(lambda _=False, c=cols: self._pick(c))
             self.sw_grp.addButton(b, i)
-            sw.addWidget(b, i // 12, i % 12)
-        custom = QPushButton("＋")
-        custom.setObjectName("swatch")
+            sw.addWidget(b, i // 13, i % 13)
+        custom = theme.Swatch(plus=True)
         custom.setToolTip("Custom colour")
         custom.clicked.connect(self._custom)
-        sw.addWidget(custom, len(items) // 12, len(items) % 12)
+        sw.addWidget(custom, len(items) // 13, len(items) % 13)
+        sw.setColumnStretch(13, 1)
         self.body.addLayout(sw)
 
         grid = QGridLayout()
@@ -485,28 +513,22 @@ class AddBgWindow(ToolWindow):
         self.copy_btn.clicked.connect(self.copy)
         self.body.addLayout(self.footer("Save with Background", self.save, self.reset, [self.copy_btn]))
 
-        self._timer = QTimer(self, singleShot=True, interval=16, timeout=self.render)
-        for s in (self.pad, self.rad, self.sha, self.ang):
-            s.valueChanged.connect(lambda _: self._timer.start())
-        self.asp.idClicked.connect(lambda _: self._timer.start())
-        self.render()
-
-    @staticmethod
-    def _swatch_css(cols: list[str]) -> str:
-        if len(cols) == 1:
-            return f"background: {cols[0]};"
-        stops = ", ".join(f"stop:{i / (len(cols) - 1):.2f} {c}" for i, c in enumerate(cols))
-        return f"background: qlineargradient(x1:0,y1:0,x2:1,y2:1, {stops});"
+        self.worker = LatestWorker(self)
+        self.worker.result.connect(self._show)
+        self._settle = QTimer(self, singleShot=True, interval=140, timeout=lambda: self.render(False))
+        for s_ in (self.pad, self.rad, self.sha, self.ang):
+            s_.valueChanged.connect(self._moved)
+        self.asp.idClicked.connect(lambda _: self.render(False))
 
     def _pick(self, cols):
         self.colors = cols
-        self.render()
+        self.render(False)
 
     def _custom(self):
         c = QColorDialog.getColor(QColor(self.colors[0]), self, "Background colour")
         if c.isValid():
             self.colors = [c.name()]
-            self.render()
+            self.render(False)
 
     def _params(self, scale: float) -> imaging.Background:
         return imaging.Background(colors=self.colors, angle=self.ang.value(),
@@ -518,24 +540,46 @@ class AddBgWindow(ToolWindow):
     def _full_scale(self) -> float:
         return max(1.0, max(self.full_size) / 1000)
 
-    def render(self):
-        k = max(self.small.size) / max(self.full_size)
-        out = imaging.add_background(self.small, self._params(k * self._full_scale()))
-        pm = QPixmap.fromImage(qimage_from_pil(out))
-        self.preview.setPixmap(pm.scaled(self.preview.size() - QSize(10, 10), Qt.KeepAspectRatio,
-                                         Qt.SmoothTransformation))
-        fw = round(out.width / k)
-        fh = round(out.height / k)
-        self.out_label.setText(f"Output  {dims_text(fw, fh)} px  ·  PNG")
+    def _moved(self, _=None):
+        self.render(True)          # quick low-res draft now ...
+        self._settle.start()       # ... sharp one when the slider rests
+
+    def render(self, draft: bool = False):
+        tw, th = self.preview.target_px()
+        src, full, fscale = self.src, self.full_size, self._full_scale()
+        vals = dict(colors=list(self.colors), angle=self.ang.value(), padding=self.pad.value() / 100,
+                    shadow=self.sha.value() / 100, aspect=self.ASPECTS[self.asp.checkedId()])
+        rad = self.rad.value()
+
+        def job():
+            long_side = max(src.size)
+            s = min(1.0, max(tw, th) / long_side)
+            if draft:
+                s = min(s, 640 / long_side)
+            small = src if s >= 1 else src.resize((max(1, round(src.width * s)), max(1, round(src.height * s))),
+                                                  Image.BILINEAR if draft else Image.LANCZOS)
+            k = max(small.size) / max(full)
+            out = imaging.add_background(small, imaging.Background(radius=int(rad * k * fscale), **vals))
+            return qimage_from_pil(out), f"Output  {dims_text(round(out.width / k), round(out.height / k))} px  ·  PNG"
+        self.worker.submit(job)
+
+    def _show(self, _token, res):
+        img, label = res
+        self.preview.set_image(img)
+        self.out_label.setText(label)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if hasattr(self, "_timer"):
-            self._timer.start()
+        if hasattr(self, "_settle"):
+            self._settle.start()
 
     def showEvent(self, e):
         super().showEvent(e)
-        QTimer.singleShot(0, self.render)
+        QTimer.singleShot(0, lambda: self.render(False))
+
+    def closeEvent(self, e):
+        self.worker.close()
+        super().closeEvent(e)
 
     def reset(self):
         self.pad.setValue(12); self.rad.setValue(24); self.sha.setValue(50); self.ang.setValue(135)
@@ -717,7 +761,7 @@ class AnnotateWindow(ToolWindow):
         self.view = AnnotateView(qimage_from_pil(pv), self)
         self.body.addWidget(self.view, 1)
 
-        row, grp = toggle_row(["➜ Arrow", "▢ Box", "◯ Circle", "✎ Pen", "▬ Marker", "T Text", "① Step"])
+        row, grp = toggle_row(["Arrow", "Box", "Circle", "Pen", "Marker", "Text", "Step"])
         grp.idClicked.connect(lambda i: setattr(self, "tool", self.TOOLS[i]))
         undo = QPushButton("Undo")
         undo.clicked.connect(self.undo)
@@ -727,17 +771,16 @@ class AnnotateWindow(ToolWindow):
         QShortcut(QKeySequence.Redo, self, activated=self.redo)
         QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.redo)
         row.addWidget(undo)
+        row.addSpacing(6)
         row.addWidget(redo)
         self.body.addLayout(row)
 
         crow = QHBoxLayout()
+        crow.setSpacing(6)
         cgrp = QButtonGroup(self)
         for i, c in enumerate(self.COLORS):
-            b = QPushButton()
-            b.setObjectName("swatch")
-            b.setCheckable(True)
+            b = theme.Swatch([c])
             b.setChecked(i == 0)
-            b.setStyleSheet(f"background: {c};")
             b.clicked.connect(lambda _=False, c=c: setattr(self, "color", c))
             cgrp.addButton(b)
             crow.addWidget(b)
@@ -875,19 +918,23 @@ class RedactWindow(ToolWindow):
 
 # ================================================================ EDIT
 class EditWindow(ToolWindow):
+    """Light / colour / rotate. The preview follows the sliders continuously: every change is
+    handed to a worker thread that only ever works on the newest request (see jobs.py), first as
+    a quick low-resolution draft, then, once the slider rests, as a sharp full-resolution frame
+    sized to the pixels the preview really has."""
+
     tool_name = "Edit"
 
     def __init__(self, path, notify):
-        super().__init__("Edit", path, notify, size=(880, 780))
-        self.small = open_preview(path, 900)
+        super().__init__("Edit", path, notify, size=(920, 820))
+        self.src = open_preview(path, 2000)           # decoded once; every frame resamples from it
         with Image.open(path) as im:
             self.full_size = im.size if im.getexif().get(0x0112, 1) not in (5, 6, 7, 8) else im.size[::-1]
         self.adj = imaging.Adjust()
         self.comparing = False
+        self._bases: dict[tuple[int, int, bool], Image.Image] = {}   # resized sources (worker thread only)
 
-        self.preview = QLabel()
-        self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumSize(360, 300)
+        self.preview = LivePreview()
         self.body.addWidget(self.preview, 1)
 
         grid = QGridLayout()
@@ -897,9 +944,9 @@ class EditWindow(ToolWindow):
             "saturation": slider(-100, 100, 0), "warmth": slider(-100, 100, 0),
             "sharpness": slider(-100, 100, 0),
         }
-        for i, (k, s) in enumerate(self.sl.items()):
-            slider_row(grid, i, k.capitalize(), s, lambda v: f"{v:+d}")
-            s.valueChanged.connect(lambda _: self._timer.start())
+        for i, (k, s_) in enumerate(self.sl.items()):
+            slider_row(grid, i, k.capitalize(), s_, lambda v: f"{v:+d}")
+            s_.valueChanged.connect(self._moved)
         self.size_sl = slider(5, 100, 100)
         slider_row(grid, len(self.sl), "Size", self.size_sl, lambda v: f"{v}%")
         self.size_sl.valueChanged.connect(self._size_label)
@@ -909,18 +956,18 @@ class EditWindow(ToolWindow):
         self.body.addLayout(grid)
 
         row = QHBoxLayout()
-        auto = QPushButton("✦ Auto")
+        auto = QPushButton("Auto")
         auto.setToolTip("Automatic light and colour")
         auto.clicked.connect(self.auto)
         row.addWidget(auto)
-        for text, fn in (("⟲", lambda: self._rot(-90)), ("⟳", lambda: self._rot(90)),
-                         ("⇋ Flip", lambda: self._flip("h")), ("⇵ Flip", lambda: self._flip("v"))):
+        for text, fn in (("Rotate left", lambda: self._rot(-90)), ("Rotate right", lambda: self._rot(90)),
+                         ("Flip horizontal", lambda: self._flip("h")), ("Flip vertical", lambda: self._flip("v"))):
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
-        self.gray = QPushButton("B&&W")
-        self.gray.setCheckable(True)
-        self.gray.toggled.connect(lambda _: self._timer.start())
+        self.gray = QCheckBox("Black && white")
+        self.gray.toggled.connect(lambda _: self.render(False))
+        row.addSpacing(6)
         row.addWidget(self.gray)
         row.addStretch(1)
         cmp_btn = QPushButton("Hold to compare")
@@ -930,16 +977,50 @@ class EditWindow(ToolWindow):
         self.body.addLayout(row)
         self.body.addLayout(self.footer("Save", self.save, self.reset))
 
-        self._timer = QTimer(self, singleShot=True, interval=16, timeout=self.render)
+        self.worker = LatestWorker(self)
+        self.worker.result.connect(self._show)
+        self._settle = QTimer(self, singleShot=True, interval=140, timeout=lambda: self.render(False))
         self._size_label()
-        self.render()
+
+    # ---- live preview
+    def _moved(self, _=None):
+        self.render(True)         # quick low-res draft right away (follows the slider) ...
+        self._settle.start()      # ... and the sharp frame once it rests
+
+    def render(self, draft: bool = False):
+        tw, th = self.preview.target_px()
+        src, comparing = self.src, self.comparing
+        adj = dataclasses.replace(self._collect(False))
+        bases = self._bases
+
+        def job():
+            w, h = src.size
+            if adj.rotate % 180:
+                w, h = h, w
+            s = min(1.0, tw / w, th / h)                    # fit the pixels the widget really has
+            if draft:
+                s = min(s, 720 / max(w, h))
+            size = (max(1, round(src.width * s)), max(1, round(src.height * s)))
+            key = (*size, draft)
+            base = bases.get(key)
+            if base is None:
+                base = src if size == src.size else src.resize(size, Image.BILINEAR if draft else Image.LANCZOS)
+                if len(bases) > 4:
+                    bases.clear()
+                bases[key] = base
+            out = base if comparing else imaging.apply_adjust(base, adj)
+            return qimage_from_pil(out)
+        self.worker.submit(job)
+
+    def _show(self, _token, img):
+        self.preview.set_image(img)
 
     def _compare(self, on: bool):
         self.comparing = on
-        self.render()
+        self.render(False)
 
     def auto(self):
-        a = imaging.auto_enhance(self.small)
+        a = imaging.auto_enhance(self.src)
         vals = {"brightness": a.brightness - 1, "contrast": a.contrast - 1, "saturation": a.saturation - 1,
                 "sharpness": (a.sharpness - 1) / 2}
         for k, v in vals.items():
@@ -955,14 +1036,14 @@ class EditWindow(ToolWindow):
     def _rot(self, d):
         self.adj.rotate = (self.adj.rotate + d) % 360
         self._size_label()
-        self.render()
+        self.render(False)
 
     def _flip(self, axis):
         if axis == "h":
             self.adj.flip_h = not self.adj.flip_h
         else:
             self.adj.flip_v = not self.adj.flip_v
-        self.render()
+        self.render(False)
 
     def _collect(self, resize: bool) -> imaging.Adjust:
         f = lambda k: 1 + self.sl[k].value() / 100
@@ -974,32 +1055,33 @@ class EditWindow(ToolWindow):
         a.resize_pct = self.size_sl.value() if resize else 100
         return a
 
-    def render(self):
-        out = self.small if self.comparing else imaging.apply_adjust(self.small, self._collect(False))
-        pm = QPixmap.fromImage(qimage_from_pil(out))
-        self.preview.setPixmap(pm.scaled(self.preview.size() - QSize(10, 10), Qt.KeepAspectRatio,
-                                         Qt.SmoothTransformation))
-
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if hasattr(self, "_timer"):
-            self._timer.start()
+        if hasattr(self, "_settle"):
+            self._settle.start()
 
     def showEvent(self, e):
         super().showEvent(e)
-        QTimer.singleShot(0, self.render)
+        QTimer.singleShot(0, lambda: self.render(False))
+
+    def closeEvent(self, e):
+        self.worker.close()
+        super().closeEvent(e)
 
     def reset(self):
-        for s in self.sl.values():
-            s.setValue(0)
+        for s_ in self.sl.values():
+            s_.blockSignals(True)
+            s_.setValue(0)
+            s_.blockSignals(False)
+            s_.valueChanged.emit(0)       # refresh the value labels
         self.size_sl.setValue(100)
         self.gray.setChecked(False)
         self.adj = imaging.Adjust()
         self._size_label()
-        self.render()
+        self.render(False)
 
     def _summary(self) -> str:
-        bits = [f"{k} {s.value():+d}" for k, s in self.sl.items() if s.value()]
+        bits = [f"{k} {s_.value():+d}" for k, s_ in self.sl.items() if s_.value()]
         if self.adj.rotate:
             bits.append(f"rotated {self.adj.rotate}°")
         if self.adj.flip_h or self.adj.flip_v:
@@ -1028,8 +1110,7 @@ class MetadataWindow(ToolWindow):
         summary = {} if is_pdf else imaging.metadata_summary(path)
         self.n_fields, self.has_gps = (len(info), False) if is_pdf else imaging.count_metadata(path)
 
-        card = QFrame()
-        card.setObjectName("card")
+        card = theme.Card()
         cl = QGridLayout(card)
         cl.setContentsMargins(14, 12, 14, 12)
         cl.setHorizontalSpacing(16)
@@ -1056,9 +1137,9 @@ class MetadataWindow(ToolWindow):
             warn.setObjectName("warn")
             self.body.addWidget(warn)
 
-        self.toggle = QPushButton(f"Show all {self.n_fields} fields")
-        self.toggle.setCheckable(True)
+        self.toggle = QCheckBox(f"Show all {self.n_fields} fields")
         self.body.addWidget(self.toggle, 0, Qt.AlignLeft)
+        self.toggle.setVisible(self.n_fields > 0)
         t = QTableWidget(len(info), 2)
         t.setHorizontalHeaderLabels(["Field", "Value"])
         t.verticalHeader().setVisible(False)
@@ -1125,14 +1206,18 @@ class CompressWindow(ToolWindow):
         self.t_box = QWidget()
         tl = QHBoxLayout(self.t_box)
         tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(0)
         tl.addWidget(QLabel("Make each file under"))
+        tl.addSpacing(12)
         self.tgrp = QButtonGroup(self)
+        cells = []
         for i, (lbl, _) in enumerate(self.TARGETS):
-            b = QPushButton(lbl)
-            b.setCheckable(True)
+            b = theme.SegButton(lbl)
             b.setChecked(i == 2)
             self.tgrp.addButton(b, i)
             tl.addWidget(b)
+            cells.append(b)
+        theme.SegButton.link(cells)
         tl.addStretch(1)
         self.t_box.setVisible(False)
         self.body.addWidget(self.t_box)
@@ -1142,20 +1227,20 @@ class CompressWindow(ToolWindow):
         self.side = QComboBox()
         for name, _ in self.SIDES:
             self.side.addItem(name)
-        g2.addWidget(self.side, 0, 1)
+        g2.addWidget(self.side, 0, 1, Qt.AlignLeft)
+        g2.setColumnStretch(2, 1)
+        g2.setHorizontalSpacing(12)
         self.webp = QCheckBox("Convert to WebP (usually the smallest)")
         g2.addWidget(self.webp, 1, 1)
         self.body.addLayout(g2)
 
-        # before / after at 100%
+        # before / after at 100%: one image pixel per screen pixel (Retina-aware), so artefacts are real
         pr = QHBoxLayout()
-        self.before = QLabel()
-        self.after = QLabel()
+        self.before = PixFrame()
+        self.after = PixFrame()
         for lab, cap in ((self.before, "Original"), (self.after, "Compressed")):
             col = QVBoxLayout()
-            lab.setFixedSize(270, 170)
-            lab.setAlignment(Qt.AlignCenter)
-            lab.setStyleSheet("border-radius: 12px; background: rgba(0,0,0,0.25);")
+            lab.setFixedSize(self.BOX_W, self.BOX_H)
             c = QLabel(cap)
             c.setObjectName("dim")
             col.addWidget(lab)
@@ -1187,10 +1272,13 @@ class CompressWindow(ToolWindow):
         self.t_box.setVisible(i == 1)
         self._timer.start()
 
+    BOX_W, BOX_H = 270, 170      # points on screen
+
     def _detail_box(self, im: Image.Image) -> tuple[int, int, int, int]:
-        """The 270×170 window with the most detail (where compression artefacts show)."""
+        """The window with the most detail (where compression artefacts show), in image pixels."""
         from PIL import ImageFilter, ImageStat
-        w, h = 270, 170
+        dpr = self.devicePixelRatioF()
+        w, h = round(self.BOX_W * dpr), round(self.BOX_H * dpr)
         if im.width <= w or im.height <= h:
             return (0, 0, min(w, im.width), min(h, im.height))
         edges = im.convert("L").filter(ImageFilter.FIND_EDGES)
@@ -1207,7 +1295,9 @@ class CompressWindow(ToolWindow):
     def _crop_100(self, im: Image.Image) -> QPixmap:
         if not hasattr(self, "_box"):
             self._box = self._detail_box(self.pv)
-        return QPixmap.fromImage(qimage_from_pil(im.crop(self._box)))
+        pm = QPixmap.fromImage(qimage_from_pil(im.crop(self._box)))
+        pm.setDevicePixelRatio(self.devicePixelRatioF())
+        return pm
 
     def _set_before(self):
         self.before.setPixmap(self._crop_100(self.pv))
@@ -1253,13 +1343,11 @@ class CompressWindow(ToolWindow):
         pct = (1 - n_cmp / max(1, o_cmp)) * 100
         fmt = target if target != "JPG" else "JPG"
         if pct >= 1:
-            self.saving.setObjectName("good")
+            theme.tone(self.saving, "good")
             self.saving.setText(f"≈ {pct:.0f}% smaller · {fmt}" + (f" · {note}" if note else ""))
         else:
-            self.saving.setObjectName("warn")
+            theme.tone(self.saving, "warn")
             self.saving.setText("Already well compressed — try a smaller size or WebP")
-        self.saving.style().unpolish(self.saving)
-        self.saving.style().polish(self.saving)
 
     @staticmethod
     def _quality_for(im, target, limit, px_ratio) -> int:

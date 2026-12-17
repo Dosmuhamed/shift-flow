@@ -1,76 +1,70 @@
-"""Frameless liquid-glass window + an image view used by all editors."""
+"""Native-looking window shell + the image views used by all editors."""
 from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizeGrip, QVBoxLayout,
-                               QWidget)
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from . import glass
+from . import theme
 
 IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 
-class GlassWindow(QWidget):
-    """Top-level glass window with its own title bar. Put content in `self.body`."""
+class AppWindow(QWidget):
+    """A normal top-level window (real title bar and traffic lights on macOS). Put content in
+    `self.body`. The file name goes in the title bar's subtitle via `set_subtitle()`."""
 
     def __init__(self, title: str, parent=None, size=(760, 640)):
         super().__init__(parent)
-        self.setWindowTitle(f"{title} — ShiftFlow")
-        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowTitle(title)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setObjectName("glassRoot")
-        self.setStyleSheet(glass.QSS)
+        self.setStyleSheet(theme.QSS)
         self.resize(*size)
-        self._drag: QPoint | None = None
-        self._acrylic = False
-        self.radius = 18
-        self.liquid = glass.LiquidBacking(self, self.radius)
-        self.liquid.changed.connect(self.update)
-        self._fade = 0.0
-
+        self._subtitle = ""
+        self._sub_label: QLabel | None = None
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 8, 14, 12)
-        outer.setSpacing(8)
-
-        bar = QHBoxLayout()
-        self.title_label = QLabel(title)
-        self.title_label.setObjectName("title")
-        bar.addWidget(self.title_label)
-        bar.addStretch(1)
-        close = QPushButton("✕")
-        close.setObjectName("chrome")
-        close.setToolTip("Close (Esc)")
-        close.clicked.connect(self.close)
-        bar.addWidget(close)
-        outer.addLayout(bar)
-
+        outer.setContentsMargins(20, 14, 20, 18)
+        outer.setSpacing(0)
         self.body = QVBoxLayout()
-        self.body.setSpacing(10)
+        self.body.setSpacing(12)
         outer.addLayout(self.body, 1)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Close), self, activated=self.close)
+        self._repolisher = theme.Repolisher(self)
 
-        grip_row = QHBoxLayout()
-        grip_row.addStretch(1)
-        grip = QSizeGrip(self)
-        grip.setFixedSize(14, 14)
-        grip_row.addWidget(grip)
-        grip_row.setContentsMargins(0, 0, 0, 0)
-        outer.addLayout(grip_row)
+    # ---- title bar subtitle (native on macOS, a quiet line at the top elsewhere)
+    def set_subtitle(self, text: str) -> None:
+        self._subtitle = text
+        if self.isVisible():
+            self._apply_subtitle()
+
+    def _apply_subtitle(self) -> None:
+        if IS_MAC:
+            from . import platform_mac
+            if platform_mac.set_subtitle(self, self._subtitle):
+                if self._sub_label is not None:
+                    self._sub_label.hide()
+                return
+        if self._sub_label is None:
+            self._sub_label = QLabel()
+            self._sub_label.setObjectName("dim")
+            self.body.insertWidget(0, self._sub_label)
+            theme.polish(self)
+        self._sub_label.setText(self._subtitle)
+        self._sub_label.setVisible(bool(self._subtitle))
 
     # ---- window behaviour
     def present(self):
-        """Centre on the cursor's screen, capture what's behind, then show."""
+        """Centre on the cursor's screen, then show and bring forward."""
         from PySide6.QtGui import QCursor, QGuiApplication
         scr = (QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()).availableGeometry()
         self.resize(min(self.width(), scr.width() - 40), min(self.height(), scr.height() - 40))
         self.move(scr.center() - self.rect().center())
         self._placed = True
-        self.liquid.capture_at(self.frameGeometry())
         self.show()
-        if sys.platform == "darwin":
+        if IS_MAC:
             from . import platform_mac
             platform_mac.activate()   # menu-bar apps aren't brought forward automatically
         self.raise_()
@@ -82,29 +76,9 @@ class GlassWindow(QWidget):
             scr = self.screen().availableGeometry()
             self.move(scr.center() - self.rect().center())
             self._placed = True
-            self.liquid.capture_at(self.frameGeometry())
-        self.liquid.excluded = glass.exclude_from_capture(int(self.winId()))
-
-    def moveEvent(self, e):
-        super().moveEvent(e)
-        self._stale()
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        glass.apply_shape(self, glass.rounded_rect_path(QRectF(self.rect()), self.radius))
-        self._stale()
-
-    def _stale(self):
-        if not self.isVisible():
-            return
-        if self.liquid.excluded:
-            self.liquid.moved()
-        elif self.liquid.image is not None:
-            # can't re-capture behind ourselves: switch to the system blur instead
-            self.liquid.image = None
-            if IS_WIN and not self._acrylic:
-                self._acrylic = glass.enable_acrylic(int(self.winId()))
-            self.update()
+        theme.polish(self)
+        if self._subtitle:
+            self._apply_subtitle()
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
@@ -112,33 +86,42 @@ class GlassWindow(QWidget):
         else:
             super().keyPressEvent(e)
 
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and e.position().y() < 40:
-            handle = self.windowHandle()
-            if handle is not None and handle.startSystemMove():
-                return  # native move: snapping etc.
-            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
-    def mouseMoveEvent(self, e):
-        if self._drag is not None:
-            self.move(e.globalPosition().toPoint() - self._drag)
+GlassWindow = AppWindow      # old name, kept for any external imports
 
-    def mouseReleaseEvent(self, e):
-        self._drag = None
 
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = glass.rounded_rect_path(r, self.radius)
-        img = self.liquid.image
-        if img is not None and not img.isNull() and img.size() == self.size():
-            p.drawImage(0, 0, img)
-            # large surfaces need more opacity than a menu so content stays readable
-            glass.paint_glass(p, path, tint=QColor(22, 17, 34, 150), rainbow_alpha=150)
-        else:
-            tint = QColor(30, 24, 44, 125) if self._acrylic else QColor(38, 30, 56, 228)
-            glass.paint_glass(p, path, tint=tint, rainbow_alpha=150)
+# ---------------------------------------------------------------- image drawing helpers
+def _checker(p: QPainter, rect: QRectF) -> None:
+    """Transparency checkerboard in neutral greys that suit the current appearance."""
+    a, b = (QColor(58, 58, 60), QColor(44, 44, 46)) if theme.is_dark() else (QColor(255, 255, 255), QColor(232, 232, 232))
+    p.fillRect(rect, a)
+    s = 10.0
+    y, row = rect.top(), 0
+    while y < rect.bottom():
+        x, col = rect.left(), 0
+        while x < rect.right():
+            if (row + col) % 2:
+                p.fillRect(QRectF(x, y, min(s, rect.right() - x), min(s, rect.bottom() - y)), b)
+            x += s
+            col += 1
+        y += s
+        row += 1
+
+
+def scaled_for_screen(image: QImage, rect: QRectF, dpr: float) -> QImage:
+    """`image` resampled to exactly the device pixels of `rect`, so painting it is a 1:1 blit
+    (no second stretch by Qt, which is what makes previews look soft or blocky on Retina)."""
+    w, h = max(1, round(rect.width() * dpr)), max(1, round(rect.height() * dpr))
+    src = image
+    if src.width() > 2 * w or src.height() > 2 * h:   # big step down: halve first so detail averages out
+        src = src.scaled(2 * w, 2 * h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    out = src if (src.width() == w and src.height() == h) else src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    out.setDevicePixelRatio(dpr)
+    return out
+
+
+def _snap(v: float, dpr: float) -> float:
+    return round(v * dpr) / dpr
 
 
 class ImageView(QWidget):
@@ -151,21 +134,24 @@ class ImageView(QWidget):
         super().__init__(parent)
         self.setMinimumSize(320, 240)
         self.setMouseTracking(True)
+        self._scaled: QImage | None = None
+        self._key = None
         self.set_image(image)
 
     def set_image(self, image: QImage):
         self.image = image
-        self.pix = QPixmap.fromImage(image)
+        self._key = None
         self.update()
 
     # geometry
     def target_rect(self) -> QRectF:
         if self.image.isNull():
             return QRectF()
-        avail = QRectF(self.rect()).adjusted(8, 8, -8, -8)
+        avail = QRectF(self.rect()).adjusted(2, 2, -2, -2)
         s = min(avail.width() / self.image.width(), avail.height() / self.image.height())
         w, h = self.image.width() * s, self.image.height() * s
-        return QRectF(avail.center().x() - w / 2, avail.center().y() - h / 2, w, h)
+        dpr = self.devicePixelRatioF()
+        return QRectF(_snap(avail.center().x() - w / 2, dpr), _snap(avail.center().y() - h / 2, dpr), w, h)
 
     def scale(self) -> float:
         t = self.target_rect()
@@ -191,13 +177,71 @@ class ImageView(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.setRenderHint(QPainter.Antialiasing)
         t = self.target_rect()
-        # checkerboard so transparency is visible
-        p.fillRect(t, QColor(255, 255, 255, 30))
-        p.drawPixmap(t, self.pix, QRectF(self.pix.rect()))
+        if t.isEmpty():
+            return
+        dpr = self.devicePixelRatioF()
+        key = (round(t.width() * dpr), round(t.height() * dpr), self.image.cacheKey(), dpr)
+        if key != self._key:
+            self._scaled = scaled_for_screen(self.image, t, dpr)
+            self._key = key
+        p.save()
+        clip = theme.rounded_clip(t, 6)
+        p.setClipPath(clip)
+        if self.image.hasAlphaChannel():
+            _checker(p, t)
+        p.drawImage(t.topLeft(), self._scaled)
+        p.restore()
+        p.setPen(QPen(theme.hairline(), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(t.adjusted(-0.5, -0.5, 0.5, 0.5), 6.5, 6.5)
         self.paint_overlay(p, t)
 
     def paint_overlay(self, p: QPainter, t: QRectF):
         pass
+
+
+class LivePreview(QWidget):
+    """A preview that is re-rendered while a slider moves. The owner renders images sized to
+    `target_px()` (the pixels this widget really has), so the final picture is shown 1:1 and sharp;
+    quick low-resolution drafts are simply stretched smoothly until the sharp one arrives."""
+
+    MARGIN = 2
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(360, 260)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.image: QImage | None = None
+
+    def target_px(self) -> tuple[int, int]:
+        dpr = self.devicePixelRatioF()
+        return (max(1, round((self.width() - 2 * self.MARGIN) * dpr)),
+                max(1, round((self.height() - 2 * self.MARGIN) * dpr)))
+
+    def set_image(self, image: QImage) -> None:
+        self.image = image
+        self.update()
+
+    def paintEvent(self, e):
+        if self.image is None or self.image.isNull():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        dpr = self.devicePixelRatioF()
+        avail = QRectF(self.rect()).adjusted(self.MARGIN, self.MARGIN, -self.MARGIN, -self.MARGIN)
+        iw, ih = self.image.width(), self.image.height()
+        s = min(avail.width() * dpr / iw, avail.height() * dpr / ih)      # device px per image px
+        w, h = iw * s / dpr, ih * s / dpr
+        t = QRectF(_snap(avail.center().x() - w / 2, dpr), _snap(avail.center().y() - h / 2, dpr), w, h)
+        p.save()
+        p.setClipPath(theme.rounded_clip(t, 6))
+        if self.image.hasAlphaChannel():
+            _checker(p, t)
+        p.drawImage(t, self.image)
+        p.restore()
+        p.setPen(QPen(theme.hairline(), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(t.adjusted(-0.5, -0.5, 0.5, 0.5), 6.5, 6.5)

@@ -27,6 +27,11 @@ class GlassStyle:
     spec: float = 0.95         # specular rim intensity
     light: tuple[float, float] = (-0.55, -0.83)  # direction *towards* the light (top-left)
 
+    def scaled(self, k: float) -> "GlassStyle":
+        """The same look at k x the pixel density (Retina): sizes are in pixels."""
+        from dataclasses import replace
+        return replace(self, bezel=self.bezel * k, strength=self.strength * k, blur=self.blur * k)
+
 
 # ---------------------------------------------------------------- signed distance fields
 def sdf_rounded_rect(w: int, h: int, x0: float, y0: float, x1: float, y1: float, r: float) -> np.ndarray:
@@ -100,8 +105,10 @@ def luminance(rgb: np.ndarray, mask: np.ndarray | None = None) -> float:
 
 
 def render(backdrop: Image.Image, sdf: np.ndarray, style: GlassStyle = GlassStyle(),
-           tint: tuple[int, int, int, float] | None = None) -> tuple[Image.Image, bool]:
-    """Return (RGBA glass image, is_light). `backdrop` must match sdf's size."""
+           tint: tuple[int, int, int, float] | None = None, scale: float = 1.0) -> tuple[Image.Image, bool]:
+    """Return (RGBA glass image, is_light). `backdrop` must match sdf's size.
+    `scale` is the pixel density the sdf/style were built for (2 on Retina), so the thin
+    rim lines keep the same on-screen thickness."""
     h, w = sdf.shape
     bg = backdrop.convert("RGB").resize((w, h)) if backdrop.size != (w, h) else backdrop.convert("RGB")
     soft = bg.filter(ImageFilter.GaussianBlur(style.blur)) if style.blur > 0 else bg
@@ -140,7 +147,7 @@ def render(backdrop: Image.Image, sdf: np.ndarray, style: GlassStyle = GlassStyl
         # on light backgrounds the curved edge reads as a soft grey bevel, so the
         # white specular line on top of it stays visible
         out -= (profile ** 1.6)[..., None] * np.array([62, 60, 54], np.float32)
-        out -= (np.clip(1 - depth / 1.6, 0, 1) * (alpha > 0))[..., None] * 40
+        out -= (np.clip(1 - depth / (1.6 * scale), 0, 1) * (alpha > 0))[..., None] * 40
     else:
         # inner bezel glow (light gathering in the curved edge)
         out += (profile ** 2)[..., None] * 38
@@ -149,8 +156,8 @@ def render(backdrop: Image.Image, sdf: np.ndarray, style: GlassStyle = GlassStyl
     lx, ly = style.light
     facing = np.clip(nx * lx + ny * ly, 0, 1)
     back = np.clip(-(nx * lx + ny * ly), 0, 1)
-    rim = np.clip(1 - depth / 2.2, 0, 1) * inside
-    rim2 = np.clip(1 - depth / 7.0, 0, 1) * inside
+    rim = np.clip(1 - depth / (2.2 * scale), 0, 1) * inside
+    rim2 = np.clip(1 - depth / (7.0 * scale), 0, 1) * inside
     spec = rim * (0.35 + 0.65 * facing ** 1.4) + rim2 * facing ** 3 * 0.35 + rim * back ** 2 * 0.45
     out += spec[..., None] * 255 * style.spec
 

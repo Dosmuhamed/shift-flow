@@ -1,4 +1,4 @@
-"""Liquid-glass notifications, bottom-right, stacked.
+"""Native-style notifications (system blur material on macOS), bottom-right, stacked.
 
 A card appears immediately while work runs (spinner), then turns into the result:
 thumbnail, what changed (e.g. "2.4 MB → 610 KB · 75% smaller") and actions:
@@ -14,14 +14,15 @@ from pathlib import Path
 from PySide6.QtCore import (QEasingCurve, QFile, QPointF, QRect, QRectF, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics,
-                           QGuiApplication, QPainter, QPainterPath, QPen, QPixmap)
+                           QGuiApplication, QPainter, QPainterPath, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import QWidget
 
-from . import glass
+from . import theme
 from .util import ui_family
 from .report import Result
 
 W, H = 380, 104
+RADIUS = 18
 GAP = 10
 MARGIN = 18
 
@@ -87,9 +88,7 @@ class ToastCard(QWidget):
         self.hover_btn = -1
         self.buttons: list[tuple[str, QRectF]] = []
         self._fade = 0.0
-        from .liquid import GlassStyle
-        self.liquid = glass.LiquidBacking(self, 20, GlassStyle(blur=8, strength=12, bezel=16))
-        self.liquid.changed.connect(self.update)
+        self.vibrant = False       # True once the system blur material sits under this window
         self.fade = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=200,
                                       easingCurve=QEasingCurve.OutCubic)
         self.fade.valueChanged.connect(self._set_fade)
@@ -137,22 +136,17 @@ class ToastCard(QWidget):
 
     def appear(self, rect: QRect):
         self.setGeometry(rect)
-        glass.apply_shape(self, glass.rounded_rect_path(QRectF(0, 0, W, H), 20))
-        self.liquid.capture_at(rect)
         self.setWindowOpacity(0.0)
         self.show()
-        self.liquid.excluded = glass.exclude_from_capture(int(self.winId()))
+        if sys.platform == "darwin" and not self.vibrant:
+            from . import platform_mac
+            # the real macOS material (live blur of what is behind, adapts to Light/Dark)
+            self.vibrant = platform_mac.add_vibrancy(self, RADIUS)
         self.fade.start()
 
     def relocate(self, rect: QRect):
-        if rect == self.geometry():
-            return
-        self.setGeometry(rect)
-        if self.liquid.excluded:
-            self.liquid.refresh()
-        else:
-            self.liquid.image = None
-            self.update()
+        if rect != self.geometry():
+            self.setGeometry(rect)
 
     def dismiss(self):
         self.spinner.stop()
@@ -219,105 +213,125 @@ class ToastCard(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = glass.rounded_rect_path(r, 20)
-        img = self.liquid.image
         err = self.state == "error"
-        if img is not None and not img.isNull() and img.size() == self.size():
-            p.drawImage(0, 0, img)
-            tint = QColor(140, 30, 50, 150) if err else QColor(20, 16, 32, 120)
-        else:
-            tint = QColor(120, 30, 45, 230) if err else QColor(34, 27, 52, 232)
-        glass.paint_glass(p, path, tint=tint, rainbow_alpha=170)
+        dark = theme.is_dark()
+        if not self.vibrant:      # no system material available: a calm opaque-ish card instead
+            pal = QGuiApplication.palette()
+            base = QColor(pal.color(QPalette.Window))
+            base.setAlpha(238)
+            p.setPen(Qt.NoPen)
+            p.setBrush(base)
+            p.drawRoundedRect(r, RADIUS, RADIUS)
+        p.setPen(QPen(theme.fg(34 if dark else 28), 1))      # hairline edge, like system notifications
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r, RADIUS, RADIUS)
+        text = theme.fg(255)
+        sub = theme.fg(150)
 
         x = 16
-        # leading visual: spinner / thumbnail / icon
-        lead = QRectF(14, (H - 56) / 2 - 8, 56, 56)
+        lead = QRectF(16, (H - 52) / 2 - 6, 52, 52)
         if self.state == "working":
-            p.setPen(QPen(QColor(255, 255, 255, 50), 4))
-            p.drawEllipse(lead.center(), 16, 16)
-            p.setPen(glass.iridescent_pen(lead.center(), 4, 255, angle=-self.spin))
-            p.drawArc(QRectF(lead.center().x() - 16, lead.center().y() - 16, 32, 32), int(-self.spin * 16), 100 * 16)
-            x = 82
+            c = lead.center()
+            ring = QRectF(c.x() - 14, c.y() - 14, 28, 28)
+            p.setPen(QPen(theme.fg(36), 3))
+            p.drawEllipse(ring)
+            p.setPen(QPen(theme.accent(), 3, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(ring, int(-self.spin * 16), 100 * 16)
+            x = 80
         elif self.thumb is not None:
             clip = QPainterPath()
-            clip.addRoundedRect(lead, 12, 12)
+            clip.addRoundedRect(lead, 11, 11)
             p.save()
             p.setClipPath(clip)
             p.drawPixmap(lead.toRect(), self.thumb,
                          QRect((self.thumb.width() - 64) // 2, (self.thumb.height() - 64) // 2, 64, 64))
             p.restore()
-            p.setPen(QPen(QColor(255, 255, 255, 110), 1))
-            p.drawRoundedRect(lead, 12, 12)
-            x = 82
+            p.setPen(QPen(theme.fg(40), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(lead.adjusted(0.5, 0.5, -0.5, -0.5), 11, 11)
+            x = 80
         else:
-            icon = {"done": "✓", "error": "!", "info": "↺"}.get(self.state, "✓")
+            col = theme.green() if self.state == "done" else theme.orange() if err else theme.accent()
+            c = lead.center()
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 34))
-            p.drawEllipse(lead.center(), 22, 22)
-            f = QFont(ui_family(False))
-            f.setPixelSize(22)
-            f.setBold(True)
-            p.setFont(f)
-            p.setPen(QColor("#8dffb8") if self.state == "done" else QColor("#ffd36b") if err else QColor(255, 255, 255))
-            p.drawText(QRectF(lead.center().x() - 22, lead.center().y() - 22, 44, 44), Qt.AlignCenter, icon)
-            x = 82
+            fill = QColor(col)
+            fill.setAlpha(46)
+            p.setBrush(fill)
+            p.drawEllipse(c, 21, 21)
+            p.setPen(QPen(col, 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+            if self.state == "done":                     # check mark
+                p.drawPolyline([QPointF(c.x() - 8, c.y() + 0.5), QPointF(c.x() - 2.5, c.y() + 6),
+                                QPointF(c.x() + 8.5, c.y() - 6)])
+            elif err:                                   # exclamation
+                p.drawLine(QPointF(c.x(), c.y() - 9), QPointF(c.x(), c.y() + 1.5))
+                p.drawPoint(QPointF(c.x(), c.y() + 8))
+            else:                                       # undo arrow
+                p.drawArc(QRectF(c.x() - 8, c.y() - 8, 16, 16), 40 * 16, 270 * 16)
+                p.drawPolyline([QPointF(c.x() + 3, c.y() - 11), QPointF(c.x() + 8, c.y() - 7), QPointF(c.x() + 2, c.y() - 3)])
+            x = 80
 
         tw = W - x - 34
         f = QFont(ui_family(True))
-        f.setPixelSize(15)
-        f.setBold(True)
+        f.setPixelSize(14)
+        f.setWeight(QFont.Weight.DemiBold)
         p.setFont(f)
         fm = QFontMetrics(f)
         title = fm.elidedText(self.title, Qt.ElideRight, int(tw))
-        p.setPen(QColor(255, 255, 255))
-        p.drawText(QRectF(x, 13, tw, 20), Qt.AlignLeft | Qt.AlignVCenter, title)
-        # highlighted figure chip (e.g. "75% smaller")
+        p.setPen(text)
+        p.drawText(QRectF(x, 14, tw, 20), Qt.AlignLeft | Qt.AlignVCenter, title)
+        # figure chip (e.g. "75% smaller")
         if self.good:
             gx = x + fm.horizontalAdvance(title) + 8
             f2 = QFont(ui_family(False))
             f2.setPixelSize(11)
-            f2.setBold(True)
+            f2.setWeight(QFont.Weight.DemiBold)
             fm2 = QFontMetrics(f2)
             gw = fm2.horizontalAdvance(self.good) + 14
             if gx + gw < W - 34:
-                chip = QRectF(gx, 14, gw, 18)
+                chip = QRectF(gx, 16, gw, 17)
+                g = theme.green()
+                bg = QColor(g)
+                bg.setAlpha(40)
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(80, 220, 140, 70))
-                p.drawRoundedRect(chip, 9, 9)
+                p.setBrush(bg)
+                p.drawRoundedRect(chip, 8.5, 8.5)
                 p.setFont(f2)
-                p.setPen(QColor("#a8ffc9"))
+                p.setPen(g)
                 p.drawText(chip, Qt.AlignCenter, self.good)
-        f.setPixelSize(12)
-        f.setBold(False)
-        p.setFont(f)
-        p.setPen(QColor(255, 255, 255, 200))
-        p.drawText(QRectF(x, 35, tw + 18, 34), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
-                   QFontMetrics(f).elidedText(self.detail, Qt.ElideMiddle, int(tw * 1.9)))
+        f3 = QFont(ui_family(False))
+        f3.setPixelSize(12)
+        p.setFont(f3)
+        p.setPen(sub)
+        p.drawText(QRectF(x, 36, tw + 18, 32), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+                   QFontMetrics(f3).elidedText(self.detail, Qt.ElideMiddle, int(tw * 1.9)))
 
-        # close ×
-        f.setPixelSize(13)
-        p.setFont(f)
-        p.setPen(QColor(255, 255, 255, 150))
-        p.drawText(QRectF(W - 30, 6, 24, 24), Qt.AlignCenter, "✕")
+        # close (x): two thin strokes
+        cx, cy = W - 20, 19
+        p.setPen(QPen(theme.fg(120), 1.5, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(cx - 4, cy - 4), QPointF(cx + 4, cy + 4))
+        p.drawLine(QPointF(cx - 4, cy + 4), QPointF(cx + 4, cy - 4))
 
-        # action buttons
+        # action buttons: quiet capsules
         self.buttons = []
         if self.state == "done" and self.result and self.result.outs:
             names = ["Open", "Show", "Undo"]
-            labels = {"Open": "Open", "Show": "Show in folder", "Undo": "Undo"}
-            f.setPixelSize(12)
-            f.setBold(True)
-            p.setFont(f)
-            fm = QFontMetrics(f)
+            labels = {"Open": "Open", "Show": "Show in Finder" if sys.platform == "darwin" else "Show in folder",
+                      "Undo": "Undo"}
+            f4 = QFont(ui_family(False))
+            f4.setPixelSize(12)
+            f4.setWeight(QFont.Weight.Medium)
+            p.setFont(f4)
+            fm4 = QFontMetrics(f4)
             bx = x
             for i, nme in enumerate(names):
-                bw = fm.horizontalAdvance(labels[nme]) + 22
-                br = QRectF(bx, H - 32, bw, 22)
+                bw = fm4.horizontalAdvance(labels[nme]) + 22
+                br = QRectF(bx, H - 34, bw, 22)
                 self.buttons.append((nme, br))
-                p.setPen(QPen(QColor(255, 255, 255, 120 if self.hover_btn == i else 60), 1))
-                p.setBrush(QColor(255, 255, 255, 60 if self.hover_btn == i else 26))
+                p.setPen(Qt.NoPen)
+                p.setBrush(theme.fg(46 if self.hover_btn == i else 24))
                 p.drawRoundedRect(br, 11, 11)
-                p.setPen(QColor(255, 255, 255))
+                p.setPen(text)
                 p.drawText(br, Qt.AlignCenter, labels[nme])
                 bx += bw + 6
 

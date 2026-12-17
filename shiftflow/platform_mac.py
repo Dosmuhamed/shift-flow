@@ -72,6 +72,83 @@ def window_number(widget) -> int:
         return 0
 
 
+def _nswindow(widget):
+    import objc
+    view = objc.objc_object(c_void_p=int(widget.winId()))
+    return view, view.window()
+
+
+def set_subtitle(widget, text: str) -> bool:
+    """Native title-bar subtitle (macOS 11+): the document name under the window title."""
+    if not OK:
+        return False
+    try:
+        _, win = _nswindow(widget)
+        if win is None or not hasattr(win, "setSubtitle_"):
+            return False
+        win.setSubtitle_(text or "")
+        return True
+    except Exception:
+        return False
+
+
+def _rounded_mask(radius: float):
+    """A stretchable rounded-rect NSImage, used to give a vibrancy view round corners."""
+    from AppKit import NSBezierPath, NSColor, NSImage, NSMakeRect
+    size = radius * 2 + 1
+    img = NSImage.alloc().initWithSize_((size, size))
+    img.lockFocus()
+    NSColor.blackColor().set()
+    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(NSMakeRect(0, 0, size, size), radius, radius).fill()
+    img.unlockFocus()
+    img.setCapInsets_((radius, radius, radius, radius))
+    img.setResizingMode_(AppKit.NSImageResizingModeStretch)
+    return img
+
+
+def add_vibrancy(widget, radius: float, material: int | None = None) -> bool:
+    """Put the system's own blur-behind material (NSVisualEffectView) under a frameless,
+    translucent Qt window, with rounded corners and a native shadow. This is the real macOS
+    material: live, adaptive to Light/Dark, no Screen Recording permission. Returns False if
+    anything is unavailable so the caller can paint a plain translucent surface instead."""
+    if not OK:
+        return False
+    try:
+        view, win = _nswindow(widget)
+        if win is None:
+            return False
+        frame_view = view.superview()
+        if frame_view is None:
+            return False
+        fx = AppKit.NSVisualEffectView.alloc().initWithFrame_(view.frame())
+        fx.setAutoresizingMask_(AppKit.NSViewWidthSizable | AppKit.NSViewHeightSizable)
+        fx.setBlendingMode_(AppKit.NSVisualEffectBlendingModeBehindWindow)
+        fx.setState_(AppKit.NSVisualEffectStateActive)
+        fx.setMaterial_(material if material is not None else AppKit.NSVisualEffectMaterialPopover)
+        fx.setMaskImage_(_rounded_mask(radius))
+        frame_view.addSubview_positioned_relativeTo_(fx, AppKit.NSWindowBelow, view)
+        win.setOpaque_(False)
+        win.setBackgroundColor_(AppKit.NSColor.clearColor())
+        win.setHasShadow_(True)
+        win.invalidateShadow()
+        widget._vibrancy_view = fx          # keep a reference
+        return True
+    except Exception:
+        return False
+
+
+def refresh_shadow(widget) -> None:
+    """Recompute the window shadow after the content changed shape."""
+    if not OK:
+        return
+    try:
+        _, win = _nswindow(widget)
+        if win is not None:
+            win.invalidateShadow()
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- screen capture
 LAST_SWEEP: list[str] = []
 
@@ -104,9 +181,10 @@ def drag_window_ids(cursor: tuple[int, int] | None = None) -> list[int]:
         return []
 
 
-def capture(x: int, y: int, w: int, h: int, below_window: int = 0):
+def capture(x: int, y: int, w: int, h: int, below_window: int = 0, native: bool = False):
     """Capture a screen rect (global points, top-left origin) as a PIL RGB image.
-    below_window: capture only what is beneath that window (excludes it and anything above)."""
+    below_window: capture only what is beneath that window (excludes it and anything above).
+    native: keep the display's real pixel density (2x on Retina) instead of shrinking to points."""
     if not OK:
         return None
     from PIL import Image
@@ -131,7 +209,8 @@ def capture(x: int, y: int, w: int, h: int, below_window: int = 0):
     bpr = Quartz.CGImageGetBytesPerRow(img)
     data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
     im = Image.frombuffer("RGBA", (width, height), bytes(data), "raw", "BGRA", bpr, 1)
-    return im.convert("RGB").resize((w, h), Image.LANCZOS)
+    im = im.convert("RGB")
+    return im if native else im.resize((w, h), Image.LANCZOS)
 
 
 def has_screen_recording() -> bool:

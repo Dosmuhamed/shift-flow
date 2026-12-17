@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".tif", ".tiff",
@@ -130,10 +131,12 @@ def ui_family(display: bool = True) -> str:
     an unknown family can resolve to a font that draws nothing (labels vanish)."""
     if display not in _FONT_FAMILY:
         from PySide6.QtGui import QFontDatabase
-        have = set(QFontDatabase.families())
-        pick = next((f for f in (_DISPLAY if display else _TEXT) if f in have), None)
-        if pick is None:
-            pick = QFontDatabase.systemFont(QFontDatabase.GeneralFont).family()
+        system = QFontDatabase.systemFont(QFontDatabase.GeneralFont).family()
+        if sys.platform == "darwin":
+            pick = system            # San Francisco: what every native control uses (verified to draw)
+        else:
+            have = set(QFontDatabase.families())
+            pick = next((f for f in (_DISPLAY if display else _TEXT) if f in have), None) or system
         _FONT_FAMILY[display] = pick
     return _FONT_FAMILY[display]
 

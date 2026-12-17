@@ -34,6 +34,10 @@ SIZE = 400          # window size (room for shadow + hover pop)
 R_OUT = 158         # outer radius of petals
 R_IN = 60           # inner radius of petals
 R_HUB = 50          # hub radius
+# Resting the cursor on the hub used to flip Convert <-> Tools after 0.4 s. With a slightly shaky hand
+# (the menu opens right under the cursor, on the hub) that fired by itself, so it is off by default.
+# Shift (tap again) and clicking the hub in click mode still flip the ring.
+HUB_DWELL_FLIP = False
 GAP_DEG = 3.2
 CORNER = 10
 
@@ -70,17 +74,21 @@ class _RenderJob(QRunnable):
     def run(self):
         try:
             from . import liquid
-            c = SIZE / 2
-            fields = [liquid.sdf_circle(SIZE, SIZE, c, c, R_HUB)]
+            k = max(1.0, self.backdrop.width / SIZE)       # 2 on a Retina display: render in real pixels
+            S = round(SIZE * k)
+            c = S / 2
+            fields = [liquid.sdf_circle(S, S, c, c, R_HUB * k)]
             for i in range(self.n):
                 a0, a1 = angles(self.n, i)
-                fields.append(liquid.sdf_ring_sector(SIZE, SIZE, c, c, R_IN, R_OUT, a0, a1, CORNER))
+                fields.append(liquid.sdf_ring_sector(S, S, c, c, R_IN * k, R_OUT * k, a0, a1, CORNER * k))
             sdf = liquid.union(*fields)
-            img, light = liquid.render(self.backdrop, sdf, liquid.GlassStyle())
-            sh = liquid.shadow(sdf, spread=26, opacity=0.42 if light else 0.30, offset=(0, 8))
+            img, light = liquid.render(self.backdrop, sdf, liquid.GlassStyle().scaled(k), scale=k)
+            sh = liquid.shadow(sdf, spread=26 * k, opacity=0.42 if light else 0.30, offset=(0, round(8 * k)))
             sh.alpha_composite(img)
+            qi = glass.qimage_from_pil(sh)
+            qi.setDevicePixelRatio(k)
             try:
-                self.sig.done.emit(self.serial, self.n, glass.qimage_from_pil(sh), light)
+                self.sig.done.emit(self.serial, self.n, qi, light)
             except RuntimeError:
                 pass
         except Exception:  # pragma: no cover - fall back to the painted glass
@@ -131,7 +139,7 @@ class RadialMenu(QWidget):
         self.swap_anim = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=220,
                                            easingCurve=QEasingCurve.OutCubic)
         self.swap_anim.valueChanged.connect(self._set_swap)
-        self.hub_timer = QTimer(self, singleShot=True, interval=420, timeout=self.next_ring)
+        self.hub_timer = QTimer(self, singleShot=True, interval=420, timeout=self._hub_flip)
         self.frame = QTimer(self, interval=16, timeout=self._tick)   # 60 fps springs
 
     # ------------------------------------------------------------ show / hide
@@ -148,17 +156,21 @@ class RadialMenu(QWidget):
         try:
             if sys.platform == "darwin":
                 # macOS captures "below the drag window": the drag picture never gets in
-                raw = glass.grab_screen(tl.x(), tl.y(), SIZE, SIZE)
+                raw = glass.grab_screen(tl.x(), tl.y(), SIZE, SIZE, native=True)
                 if raw is None:
                     raise RuntimeError("capture failed")
+                kk = raw.width / SIZE
                 from . import platform_mac
                 print("menu: mac windows at cursor:", "; ".join(platform_mac.LAST_SWEEP), flush=True)
                 if self.got_drag or paths is None:
                     # belt and braces: Finder's drag picture (icon + name label) sits on the
                     # cursor; erase that area — it ends up under the hub, blurred anyway
-                    cx, cy = pos.x() - tl.x(), pos.y() - tl.y()
-                    raw = glass.inpaint_rects(raw, [(cx - 70, cy - 64, cx + 70, cy + 64)])
-                shot = QPixmap.fromImage(glass.qimage_from_pil(raw))
+                    cx, cy = (pos.x() - tl.x()) * kk, (pos.y() - tl.y()) * kk
+                    raw = glass.inpaint_rects(raw, [(int(cx - 70 * kk), int(cy - 64 * kk),
+                                                     int(cx + 70 * kk), int(cy + 64 * kk))], pad=int(6 * kk))
+                qi = glass.qimage_from_pil(raw)
+                qi.setDevicePixelRatio(kk)
+                shot = QPixmap.fromImage(qi)
             else:
                 with glass.hidden_drag_images() as hid:
                     shot = scr.grabWindow(0, tl.x() - g.left(), tl.y() - g.top(), SIZE, SIZE)
@@ -273,6 +285,15 @@ class RadialMenu(QWidget):
             path = path.united(outer)       # united, not added: odd-even fill would punch a hole
         glass.apply_shape(self, path)
 
+    def _hub_flip(self):
+        """Resting on the hub flips the ring once. next_ring() resets the hover state, so without
+        this the next drag-move event would re-arm the timer and the ring would flip forever;
+        flip again only after the cursor has visited a petal."""
+        print("ring flip: hub dwell", flush=True)
+        self.next_ring()
+        self.hover = -2
+        self.hub_armed = False
+
     def next_ring(self):
         if len(self.ring_names) > 1:
             self.ring_idx = (self.ring_idx + 1) % len(self.ring_names)
@@ -342,7 +363,7 @@ class RadialMenu(QWidget):
             self.hover = h
             if h >= 0:
                 self.hub_armed = True  # visited a petal: hovering the hub may now flip rings
-            if h == -2 and self.hub_armed and len(self.ring_names) > 1:
+            if HUB_DWELL_FLIP and h == -2 and self.hub_armed and len(self.ring_names) > 1:
                 self.hub_timer.start()
             else:
                 self.hub_timer.stop()
