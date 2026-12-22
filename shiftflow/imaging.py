@@ -67,15 +67,27 @@ def compress_pdf(src: str | Path, image_dpi: int = 150, quality: int = 70) -> Pa
     return out
 
 
-def encode_size(im: Image.Image, target: str, quality: int) -> int:
-    """Bytes `im` would take saved as `target` at `quality` (PNG = palette-quantised)."""
+def encode(im: Image.Image, target: str, quality: int) -> bytes:
+    """`im` compressed as `target` at `quality` (PNG = palette-quantised like pngquant, keeps
+    transparency). The preview, the size estimate and the saved file all come from here."""
     buf = io.BytesIO()
     if target == "PNG":
         colors = max(16, min(256, int(quality * 2.56)))
-        im.convert("RGBA").quantize(colors=colors, method=Image.Quantize.FASTOCTREE).save(buf, "PNG", optimize=True)
+        im = im.convert("RGBA")
+        # colours hidden under fully transparent pixels would waste palette entries
+        clear = im.getchannel("A").point(lambda v: 255 if v == 0 else 0)
+        if clear.getbbox():
+            im = im.copy()
+            im.paste((0, 0, 0, 0), mask=clear)
+        im.quantize(colors=colors, method=Image.Quantize.FASTOCTREE,
+                    dither=Image.Dither.FLOYDSTEINBERG).save(buf, "PNG", optimize=True)
     else:
         save_image(im, buf, target, quality=quality)
-    return buf.tell()
+    return buf.getvalue()
+
+
+def encode_size(im: Image.Image, target: str, quality: int) -> int:
+    return len(encode(im, target, quality))
 
 
 def lossy_target(src: str | Path, to_webp: bool = False) -> str:
@@ -113,20 +125,18 @@ def compress_to(src: str | Path, quality: int, max_side: int | None, target: str
     if max_side and max(im.size) > max_side:
         im.thumbnail((max_side, max_side), Image.LANCZOS)
     out = sibling(src, "Compressed", "." + ("jpg" if target == "JPG" else target.lower()))
-    if target == "PNG":
-        colors = max(16, min(256, int(quality * 2.56)))
-        q = im.convert("RGBA").quantize(colors=colors, method=Image.Quantize.FASTOCTREE,
-                                        dither=Image.Dither.FLOYDSTEINBERG)
-        atomic_save(lambda dst: q.save(dst, "PNG", optimize=True), out)
-    else:
-        save_image(im, out, target, quality=quality)
+    data = encode(im, target, quality)
+    atomic_save(lambda dst: Path(dst).write_bytes(data), out)
     return out
 
 
 # ---------------------------------------------------------------- resize
-def resize_dims(size: tuple[int, int], mode: str, value: int) -> tuple[int, int]:
-    """mode: 'pct' (value %), 'long' (longest side px), 'w' (width px), 'h' (height px)."""
+def resize_dims(size: tuple[int, int], mode: str, value) -> tuple[int, int]:
+    """mode: 'pct' (value %), 'long' (longest side px), 'w' (width px), 'h' (height px),
+    'scale' (value = (x factor, y factor): stretched independently)."""
     w, h = size
+    if mode == "scale":
+        return max(1, round(w * value[0])), max(1, round(h * value[1]))
     if mode == "pct":
         k = value / 100
     elif mode == "long":
@@ -370,7 +380,10 @@ def rotate_pdf(src: str | Path, degrees: int = 90) -> Path:
 
 
 # ---------------------------------------------------------------- redact
-def redact(im: Image.Image, rects: list[tuple[int, int, int, int]], mode: str = "black") -> Image.Image:
+def redact(im: Image.Image, rects: list[tuple[int, int, int, int]], mode: str = "black",
+           scale: float = 1.0) -> Image.Image:
+    """scale: size of `im` relative to the full picture (previews are smaller), so blocks and blur
+    look the same in the preview as in the saved file."""
     im = im.copy()
     for (x0, y0, x1, y1) in rects:
         box = (max(0, min(x0, x1)), max(0, min(y0, y1)),
@@ -383,11 +396,11 @@ def redact(im: Image.Image, rects: list[tuple[int, int, int, int]], mode: str = 
             region = im.crop(box)
             if mode == "pixelate":
                 w, h = region.size
-                f = max(8, min(w, h) // 6)
+                f = max(1, round(max(8 * scale, min(w, h) / 6)))
                 region = region.resize((max(1, w // f), max(1, h // f)), Image.BILINEAR)
                 region = region.resize((w, h), Image.NEAREST)
             else:  # blur – strong enough that text can't be recovered
-                region = region.filter(ImageFilter.GaussianBlur(max(12, min(region.size) / 3)))
+                region = region.filter(ImageFilter.GaussianBlur(max(12 * scale, min(region.size) / 3)))
             im.paste(region, box[:2])
     return im
 
@@ -407,32 +420,62 @@ class Adjust:
     resize_pct: int = 100
 
 
+def _visible(im: Image.Image) -> Image.Image | None:
+    """Mask of the pixels one can see (None = all). Statistics must ignore the colours hidden under
+    transparency: they are arbitrary, and differ between a preview and the full-size file."""
+    if im.mode != "RGBA":
+        return None
+    m = im.getchannel("A").point(lambda v: 255 if v > 127 else 0)
+    return m if m.getbbox() else None
+
+
+SHARPEN_REF = 1600      # up to this long side (px), sharpening works on single-pixel detail
+
+
+def _sharpen(im: Image.Image, amount: float, scale: float) -> Image.Image:
+    """Sharpen (>1) or soften (<1). The radius follows the picture's size, so a 12 MP photo gets a
+    visible effect and the reduced preview shows the same one. Works on premultiplied colour, so
+    no halo of hidden colours appears around transparent edges."""
+    radius = 0.68 * max(1.0, max(im.size) / scale / SHARPEN_REF) * scale
+    if im.mode == "RGBA":
+        soft = im.convert("RGBa").filter(ImageFilter.GaussianBlur(radius)).convert("RGBA").convert("RGB")
+    else:
+        soft = im.filter(ImageFilter.GaussianBlur(radius)).convert("RGB")
+    return Image.blend(soft, im.convert("RGB"), amount)
+
+
 def auto_enhance(im: Image.Image) -> Adjust:
     """Pick gentle adjustments from the histogram (like a phone's 'auto' button)."""
     from PIL import ImageStat
-    g = im.convert("L")
-    st = ImageStat.Stat(g)
+    mask = _visible(im)
+    im = im.convert("RGB")
+    st = ImageStat.Stat(im.convert("L"), mask)
     mean, std = st.mean[0], st.stddev[0]
     a = Adjust()
     a.brightness = max(0.85, min(1.25, 1 + (118 - mean) / 400))
     a.contrast = max(0.95, min(1.3, 1 + (58 - std) / 160))
-    sat = ImageStat.Stat(im.convert("HSV").split()[1]).mean[0]
+    sat = ImageStat.Stat(im.convert("HSV").split()[1], mask).mean[0]
     a.saturation = max(1.0, min(1.3, 1 + (110 - sat) / 400))
     a.sharpness = 1.15
     return a
 
 
-def apply_adjust(im: Image.Image, a: Adjust) -> Image.Image:
+def apply_adjust(im: Image.Image, a: Adjust, scale: float = 1.0) -> Image.Image:
+    """scale: size of `im` relative to the full picture (< 1 for previews)."""
     alpha = im.split()[3] if im.mode == "RGBA" else None
     rgb = im.convert("RGB")
     if a.brightness != 1.0:
         rgb = ImageEnhance.Brightness(rgb).enhance(a.brightness)
     if a.contrast != 1.0:
-        rgb = ImageEnhance.Contrast(rgb).enhance(a.contrast)
+        from PIL import ImageStat
+        mean = int(ImageStat.Stat(rgb.convert("L"), _visible(im)).mean[0] + 0.5)
+        rgb = Image.blend(Image.new("RGB", rgb.size, (mean,) * 3), rgb, a.contrast)
     if a.saturation != 1.0:
         rgb = ImageEnhance.Color(rgb).enhance(a.saturation)
     if a.sharpness != 1.0:
-        rgb = ImageEnhance.Sharpness(rgb).enhance(a.sharpness)
+        if alpha is not None:
+            rgb.putalpha(alpha)
+        rgb = _sharpen(rgb, a.sharpness, scale)
     if a.warmth:
         r, g, b = rgb.split()
         k = a.warmth * 25
@@ -508,9 +551,9 @@ def rounded_mask(size: tuple[int, int], radius: int) -> Image.Image:
 ASPECTS = {"1:1": 1.0, "4:3": 4 / 3, "16:9": 16 / 9, "9:16": 9 / 16, "4:5": 4 / 5, "3:2": 1.5}
 
 
-def add_background(im: Image.Image, bg: Background) -> Image.Image:
-    im = im.convert("RGBA")
-    w, h = im.size
+def background_size(size: tuple[int, int], bg: Background) -> tuple[int, int]:
+    """Output size of add_background() for a picture of `size`."""
+    w, h = size
     pad = int(max(w, h) * bg.padding)
     cw, ch = w + 2 * pad, h + 2 * pad
     if bg.aspect in ASPECTS:
@@ -519,6 +562,13 @@ def add_background(im: Image.Image, bg: Background) -> Image.Image:
             cw = int(round(ch * r))
         else:
             ch = int(round(cw / r))
+    return cw, ch
+
+
+def add_background(im: Image.Image, bg: Background) -> Image.Image:
+    im = im.convert("RGBA")
+    w, h = im.size
+    cw, ch = background_size(im.size, bg)
     canvas = gradient((cw, ch), bg.colors, bg.angle).convert("RGBA")
     x, y = (cw - w) // 2, (ch - h) // 2
     radius = min(bg.radius, min(w, h) // 2)

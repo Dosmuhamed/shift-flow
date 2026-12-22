@@ -42,8 +42,6 @@ class LatestWorker(QObject):
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
-        self._pool = QThreadPool(self)
-        self._pool.setMaxThreadCount(1)
         self._pending: tuple[Callable[[], Any], Any] | None = None
         self._busy = False
         self._closed = False
@@ -65,7 +63,8 @@ class LatestWorker(QObject):
         self._busy = True
         job = _Job(fn, token)
         job.sig.done.connect(lambda t, r, j=job: (release(j), self._finished(t, r)))
-        self._pool.start(keep(job))
+        # the shared pool, not one of our own: closing a window must not wait for a running job
+        QThreadPool.globalInstance().start(keep(job))
 
     def _finished(self, token: Any, res: Any) -> None:
         self._busy = False

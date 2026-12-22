@@ -34,15 +34,57 @@ NO_ALPHA = {"JPG", "PDF", "BMP"}
 
 
 # ---------------------------------------------------------------- images
+def _to_srgb(im: Image.Image) -> Image.Image:
+    """Bake an embedded colour profile (Display P3 from iPhones, Adobe RGB, CMYK…) into plain sRGB,
+    so colours look the same in previews, in results and in other apps."""
+    icc = im.info.get("icc_profile")
+    if not icc or im.mode not in ("RGB", "RGBA", "CMYK"):
+        return im
+    from PIL import ImageCms
+    try:
+        prof = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        if "srgb" not in ImageCms.getProfileDescription(prof).lower():
+            alpha = im.getchannel("A") if im.mode == "RGBA" else None
+            src = im.convert("RGB") if alpha is not None else im
+            out = ImageCms.profileToProfile(src, prof, ImageCms.createProfile("sRGB"), outputMode="RGB")
+            if alpha is not None:
+                out.putalpha(alpha)
+            out.info = dict(im.info)
+            im = out
+        im.info.pop("icc_profile", None)
+    except Exception:
+        pass            # broken profile: keep the pixels as they are
+    return im
+
+
+def normalise(im: Image.Image) -> Image.Image:
+    """Any decoded image → L, RGB or RGBA in sRGB. Used by both previews and results, so what a
+    tool shows is what it saves."""
+    if im.mode in ("I", "F") or im.mode.startswith("I;16"):
+        # 16-bit greyscale: scale down (Pillow's own convert() clips almost everything to white)
+        import numpy as np
+        a = np.asarray(im).astype("float32")
+        top = 65535.0 if a.max(initial=0) > 255 else 255.0
+        return Image.fromarray((a * (255.0 / top)).clip(0, 255).astype("uint8"))
+    if im.mode in ("P", "LA", "PA", "La", "RGBa") or "transparency" in im.info:
+        im = im.convert("RGBA")
+    im = _to_srgb(im)
+    if im.mode not in ("RGB", "RGBA", "L"):
+        im = im.convert("RGB")
+    return im
+
+
 def open_image(path: str | Path) -> Image.Image:
     im = Image.open(path)
     im.seek(0)
-    im = ImageOps.exif_transpose(im)  # honour camera rotation
-    if im.mode in ("P", "LA", "PA"):
-        im = im.convert("RGBA")
-    elif im.mode not in ("RGB", "RGBA", "L"):
-        im = im.convert("RGB")
-    return im
+    return normalise(ImageOps.exif_transpose(im))  # honour camera rotation
+
+
+def image_size(path: str | Path) -> tuple[int, int]:
+    """(width, height) as displayed, i.e. with the camera rotation applied. Header only: fast."""
+    with Image.open(path) as im:
+        w, h = im.size
+        return (h, w) if im.getexif().get(0x0112, 1) in (5, 6, 7, 8) else (w, h)
 
 
 def open_preview(path: str | Path, max_side: int = 1400) -> Image.Image:
@@ -51,11 +93,7 @@ def open_preview(path: str | Path, max_side: int = 1400) -> Image.Image:
     im.seek(0)
     if im.format == "JPEG":
         im.draft("RGB", (max_side, max_side))
-    im = ImageOps.exif_transpose(im)
-    if im.mode in ("P", "LA", "PA"):
-        im = im.convert("RGBA")
-    elif im.mode not in ("RGB", "RGBA", "L"):
-        im = im.convert("RGB")
+    im = normalise(ImageOps.exif_transpose(im))
     if max(im.size) > max_side:
         im.thumbnail((max_side, max_side), Image.LANCZOS)
     return im

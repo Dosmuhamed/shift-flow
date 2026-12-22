@@ -45,7 +45,8 @@ def hairline() -> QColor:
 
 
 def accent() -> QColor:
-    return QColor(QApplication.palette().color(QPalette.Highlight))
+    # the system accent (Highlight is the paler text-selection colour)
+    return QColor(QApplication.palette().color(QPalette.ColorGroup.Active, QPalette.Accent))
 
 
 def green() -> QColor:

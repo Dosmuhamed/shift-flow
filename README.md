@@ -26,6 +26,17 @@ ShiftFlow lives in the menu bar and has no Dock icon. Click the menu bar icon fo
 | Word (.docx) | PDF, TXT | — |
 | Text (.txt, .md, .csv…) | PDF, DOCX | — |
 
+### Image tools
+
+Every preview shows what will be saved. In Crop, Annotate, Redact and Compress, pinch (or ⌘-scroll) to zoom and scroll with two fingers to move around.
+
+- **Resize**: pull a corner to scale, an edge to stretch, Shift + corner for a free shape. Presets and exact pixels are below the picture.
+- **Crop**: drag the handles; Shift keeps the proportions, arrow keys nudge the selection, double-click resets.
+- **Compress**: drag the divider to compare the original with the result; the size shown is the real one.
+- **Edit**: hold the mouse button on the picture to see the original; double-click a slider to reset it.
+- **Annotate**: choose **Move** to drag, recolour, resize or delete what you've drawn; double-click a text to change it.
+- **Redact**: hidden areas can be moved, resized and deleted until you save.
+
 ## Run from source
 
 Requires Python 3.11–3.13 (PySide6 and PyMuPDF may not have wheels for newer versions).

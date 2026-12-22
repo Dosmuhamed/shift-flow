@@ -74,6 +74,9 @@ def window_number(widget) -> int:
 
 def _nswindow(widget):
     import objc
+    from PySide6.QtGui import QGuiApplication
+    if QGuiApplication.platformName() != "cocoa":      # headless: winId() is not an NSView
+        raise RuntimeError("no native window")
     view = objc.objc_object(c_void_p=int(widget.winId()))
     return view, view.window()
 

@@ -12,7 +12,7 @@ from typing import Callable
 from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl
 import dataclasses
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QImage, QKeySequence,
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetricsF, QGuiApplication, QImage, QKeySequence,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -21,11 +21,11 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox,
 
 from . import imaging, theme
 from .util import ui_family
-from .convert import open_image, open_preview
+from .convert import image_size, open_image, open_preview
 from .glass import pil_from_qimage, qimage_from_pil
 from .jobs import LatestWorker
 from .util import file_size, human_size, sibling
-from .window import AppWindow, ImageView, LivePreview
+from .window import AppWindow, CompareView, ImageView, LivePreview, ResizeView, handle, pill
 
 Notify = Callable[..., None]
 
@@ -38,10 +38,22 @@ def section(text: str) -> QLabel:
 
 
 def slider(lo: int, hi: int, val: int) -> QSlider:
-    s = QSlider(Qt.Horizontal)
+    s = ResetSlider(val)
     s.setRange(lo, hi)
     s.setValue(val)
     return s
+
+
+class ResetSlider(QSlider):
+    """Double-click puts it back to its starting value."""
+
+    def __init__(self, default: int):
+        super().__init__(Qt.Horizontal)
+        self.default = default
+        self.setToolTip("Double-click to reset")
+
+    def mouseDoubleClickEvent(self, e):
+        self.setValue(self.default)
 
 
 def toggle_row(labels: list[str], checked: int = 0) -> tuple[QHBoxLayout, QButtonGroup]:
@@ -79,22 +91,13 @@ def dims_text(w: int, h: int) -> str:
     return f"{w} × {h}"
 
 
-class PixFrame(QLabel):
-    """A fixed-size picture slot with rounded corners and a hairline border."""
+PREVIEW = 2400      # longest side (px) of the copy that editors show; enough to zoom in on Retina
 
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect())
-        pm = self.pixmap()
-        p.setClipPath(theme.rounded_clip(r, 8))
-        p.fillRect(r, theme.fg(16))
-        if pm is not None and not pm.isNull():
-            p.drawPixmap(QPointF(0, 0), pm)
-        p.setClipping(False)
-        p.setPen(QPen(theme.hairline(), 1))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+def tip(text: str) -> QLabel:
+    l = QLabel(text)
+    l.setObjectName("dim")
+    return l
 
 
 class _Subtitle:
@@ -168,16 +171,31 @@ class ToolWindow(AppWindow):
 
 # ================================================================ CROP
 class CropView(ImageView):
+    """Selection in preview pixels; `kx, ky` turn them into pixels of the real file (each axis has
+    its own factor, because a reduced preview is rounded to whole pixels)."""
+
     HANDLE = 9
 
-    def __init__(self, image: QImage, k: float):
+    def __init__(self, image: QImage, full: tuple[int, int]):
         super().__init__(image)
-        self.k = k
+        self.full = full
         self.ratio: float | None = None
         self.sel = QRectF(0, 0, image.width(), image.height())
         self._mode: str | None = None
         self._start = QPointF()
         self._orig = QRectF()
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    @property
+    def kx(self) -> float:
+        return self.full[0] / self.image.width()
+
+    @property
+    def ky(self) -> float:
+        return self.full[1] / self.image.height()
+
+    def out_size(self) -> tuple[int, int]:
+        return max(1, round(self.sel.width() * self.kx)), max(1, round(self.sel.height() * self.ky))
 
     def set_ratio(self, ratio: float | None):
         self.ratio = ratio
@@ -205,9 +223,9 @@ class CropView(ImageView):
         inside_x = r.left() - h <= pos.x() <= r.right() + h
         inside_y = r.top() - h <= pos.y() <= r.bottom() + h
         if t and l: return "tl"
+        if b and rt: return "br"
         if t and rt: return "tr"
         if b and l: return "bl"
-        if b and rt: return "br"
         if t and inside_x: return "t"
         if b and inside_x: return "b"
         if l and inside_y: return "l"
@@ -235,40 +253,71 @@ class CropView(ImageView):
             self.setCursor(self.CURSORS.get(m, Qt.CrossCursor))
             return
         p = self.clamp_image(self.to_image(e.position()))
-        W, H = self.image.width(), self.image.height()
-        r = QRectF(self._orig)
+        ratio = self.ratio
+        if ratio is None and e.modifiers() & Qt.ShiftModifier and self._orig.height() > 0:
+            ratio = 1.0 if self._mode == "new" else self._orig.width() / self._orig.height()
         if self._mode == "move":
-            d = p - self._start
-            r.translate(d)
-            r.moveLeft(min(max(r.left(), 0), W - r.width()))
-            r.moveTop(min(max(r.top(), 0), H - r.height()))
-        elif self._mode == "new":
-            r = QRectF(self._start, p).normalized()
-            if self.ratio and r.height() > 0:
-                r.setHeight(r.width() / self.ratio)
+            r = QRectF(self._orig)
+            r.translate(p - self._start)
+            r = self._inside(r)
         else:
-            if "l" in self._mode: r.setLeft(p.x())
-            if "r" in self._mode: r.setRight(p.x())
-            if "t" in self._mode: r.setTop(p.y())
-            if "b" in self._mode: r.setBottom(p.y())
-            r = r.normalized()
-            if self.ratio:
-                if self._mode in ("t", "b"):
-                    r.setWidth(r.height() * self.ratio)
-                else:
-                    nh = r.width() / self.ratio
-                    if "t" in self._mode:
-                        r.setTop(r.bottom() - nh)
-                    else:
-                        r.setHeight(nh)
-        r = r.intersected(QRectF(0, 0, W, H))
+            r = self._resized(p, ratio)
         if r.width() >= 4 and r.height() >= 4:
             self.sel = r
         self.update()
         self.changed.emit()
 
+    def _inside(self, r: QRectF) -> QRectF:
+        r.moveLeft(min(max(r.left(), 0), self.image.width() - r.width()))
+        r.moveTop(min(max(r.top(), 0), self.image.height() - r.height()))
+        return r
+
+    def _resized(self, p: QPointF, ratio: float | None) -> QRectF:
+        """The selection while a handle is dragged to `p`: the opposite side stays put, the
+        proportions (if any) hold exactly, and nothing leaves the picture."""
+        W, H, o, m = self.image.width(), self.image.height(), self._orig, self._mode
+        if m == "new":
+            anchor, corner = self._start, True
+            left, up = p.x() < anchor.x(), p.y() < anchor.y()
+        else:
+            corner = len(m) == 2
+            left, up = "l" in m, "t" in m
+            anchor = QPointF(o.right() if left else o.left(), o.bottom() if up else o.top())
+        dx, dy = p.x() - anchor.x(), p.y() - anchor.y()
+        if not ratio:
+            r = QRectF(o)
+            if corner:
+                return QRectF(anchor, p).normalized()
+            if m in ("l", "r"):
+                return QRectF(QPointF(anchor.x(), o.top()), QPointF(p.x(), o.bottom())).normalized()
+            return QRectF(QPointF(o.left(), anchor.y()), QPointF(o.right(), p.y())).normalized()
+        room_x = anchor.x() if left else W - anchor.x()
+        room_y = anchor.y() if up else H - anchor.y()
+        if corner:
+            w = min(max(abs(dx), abs(dy) * ratio), room_x, room_y * ratio)
+            h = w / ratio
+            return QRectF(anchor.x() - w if left else anchor.x(), anchor.y() - h if up else anchor.y(), w, h)
+        c = o.center()
+        if m in ("l", "r"):
+            w = min(max(0.0, -dx if left else dx), room_x, 2 * min(c.y(), H - c.y()) * ratio)
+            h = w / ratio
+            return QRectF(anchor.x() - w if left else anchor.x(), c.y() - h / 2, w, h)
+        h = min(max(0.0, -dy if up else dy), room_y, 2 * min(c.x(), W - c.x()) / ratio)
+        w = h * ratio
+        return QRectF(c.x() - w / 2, anchor.y() - h if up else anchor.y(), w, h)
+
     def mouseReleaseEvent(self, e):
         self._mode = None
+
+    def keyPressEvent(self, e):
+        step = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}.get(e.key())
+        if step is None:
+            super().keyPressEvent(e)
+            return
+        n = 10 if e.modifiers() & Qt.ShiftModifier else 1      # real pixels
+        self.sel = self._inside(self.sel.translated(step[0] * n / self.kx, step[1] * n / self.ky))
+        self.update()
+        self.changed.emit()
 
     def paint_overlay(self, p: QPainter, t: QRectF):
         r = self.rect_to_widget(self.sel)
@@ -276,64 +325,55 @@ class CropView(ImageView):
         shade.addRect(t)
         hole = QPainterPath()
         hole.addRect(r)
-        p.fillPath(shade.subtracted(hole), QColor(0, 0, 0, 140))
-        p.setPen(QPen(QColor(255, 255, 255, 235), 1.5))
+        p.fillPath(shade.subtracted(hole), QColor(0, 0, 0, 150))
+        if self._mode:            # rule of thirds only while adjusting: the picture stays clean
+            p.setPen(QPen(QColor(255, 255, 255, 90), 1))
+            for i in (1, 2):
+                x = r.left() + r.width() * i / 3
+                y = r.top() + r.height() * i / 3
+                p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+                p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 90), 3))            # dark edge: visible on white pictures too
         p.drawRect(r)
-        p.setPen(QPen(QColor(255, 255, 255, 70), 1))
-        for i in (1, 2):  # rule of thirds
-            x = r.left() + r.width() * i / 3
-            y = r.top() + r.height() * i / 3
-            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
-            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-        p.setBrush(QColor(255, 255, 255))
-        p.setPen(QPen(QColor(0, 0, 0, 70), 1))
+        p.setPen(QPen(QColor(255, 255, 255, 240), 1.5))
+        p.drawRect(r)
+        c = r.center()
         for pt in (r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()):
-            p.drawEllipse(pt, 5.5, 5.5)
-        p.setPen(Qt.NoPen)
-        # live output size badge
-        txt = dims_text(round(self.sel.width() * self.k), round(self.sel.height() * self.k))
-        f = QFont(ui_family(False))
-        f.setPixelSize(12)
-        f.setBold(True)
-        p.setFont(f)
-        w = p.fontMetrics().horizontalAdvance(txt) + 18
-        badge = QRectF(r.center().x() - w / 2, r.bottom() - 30, w, 22)
-        if badge.top() < r.top() + 4:
-            badge.moveTop(r.bottom() + 6)
-        p.setBrush(QColor(20, 16, 32, 190))
-        p.drawRoundedRect(badge, 11, 11)
-        p.setPen(QColor(255, 255, 255))
-        p.drawText(badge, Qt.AlignCenter, txt)
+            handle(p, pt)
+        if min(r.width(), r.height()) > 60:
+            for pt in (QPointF(c.x(), r.top()), QPointF(c.x(), r.bottom()), QPointF(r.left(), c.y()), QPointF(r.right(), c.y())):
+                handle(p, pt, 4.5)
+        if self._mode:            # the fields below show it otherwise
+            pill(p, dims_text(*self.out_size()), QPointF(c.x(), r.bottom() - 24), QRectF(self.rect()))
 
 
 class CropWindow(ToolWindow):
     tool_name = "Crop"
     RATIOS = [("Free", None), ("Original", "orig"), ("1:1", 1.0), ("4:3", 4 / 3), ("3:2", 1.5),
-              ("16:9", 16 / 9), ("9:16", 9 / 16), ("4:5", 0.8)]
+              ("16:9", 16 / 9), ("4:5", 0.8)]
 
     def __init__(self, path, notify):
-        super().__init__("Crop Image", path, notify)
-        pv = open_preview(path, 1400)
-        with Image.open(path) as im:
-            fw, fh = im.size
-        from PIL import ImageOps
-        with Image.open(path) as im:
-            o = im.getexif().get(0x0112, 1)
-        if o in (5, 6, 7, 8):
-            fw, fh = fh, fw
-        self.full_size = (fw, fh)
+        super().__init__("Crop Image", path, notify, size=(860, 740))
+        self.base = open_preview(path, PREVIEW)
+        self.full_size = image_size(path)
         self.rot = 0
-        self.base = pv
-        self.view = CropView(qimage_from_pil(pv), fw / pv.width)
+        self.flipped = False
+        self.view = CropView(qimage_from_pil(self.base), self.full_size)
         self.body.addWidget(self.view, 1)
 
-        self.body.addWidget(section("Aspect ratio"))
         row, self.grp = toggle_row([n for n, _ in self.RATIOS])
         self.grp.idClicked.connect(self._ratio)
+        self.swap = QPushButton("Portrait ⇄ Landscape")
+        self.swap.setToolTip("Turn the chosen proportions on their side (4:3 → 3:4)")
+        self.swap.clicked.connect(self._swap)
+        self.swap.setEnabled(False)
+        row.addWidget(self.swap)
         for txt, d in (("Rotate left", -90), ("Rotate right", 90)):
             b = QPushButton(txt)
             b.setToolTip("Rotate 90°")
             b.clicked.connect(lambda _=False, d=d: self._rotate(d))
+            row.addSpacing(6)
             row.addWidget(b)
         self.body.addLayout(row)
 
@@ -349,84 +389,95 @@ class CropWindow(ToolWindow):
         dims.addWidget(self.h)
         dims.addWidget(QLabel("px"))
         dims.addStretch(1)
-        tip = QLabel("Double-click the image to reset")
-        tip.setObjectName("dim")
-        dims.addWidget(tip)
+        dims.addWidget(tip("Drag the handles · Shift keeps proportions · arrows nudge · pinch to zoom · double-click resets"))
         self.body.addLayout(dims)
-        self.w.editingFinished.connect(self._from_spin)
-        self.h.editingFinished.connect(self._from_spin)
+        self.w.editingFinished.connect(lambda: self._from_spin("w"))
+        self.h.editingFinished.connect(lambda: self._from_spin("h"))
         self.view.changed.connect(self._to_spin)
         self._to_spin()
-        self.body.addLayout(self.footer("Apply", self.apply, self.reset))
+        self.body.addLayout(self.footer("Crop", self.apply, self.reset))
+        self.view.setFocus()
+
+    def _current_ratio(self) -> float | None:
+        r = self.RATIOS[self.grp.checkedId()][1]
+        if r == "orig":
+            r = self.view.full[0] / self.view.full[1]
+        if r and self.flipped:
+            r = 1 / r
+        # proportions of the real file, expressed in preview pixels
+        return r * self.view.ky / self.view.kx if r else None
 
     def _ratio(self, i):
-        r = self.RATIOS[i][1]
-        if r == "orig":
-            r = self.view.image.width() / self.view.image.height()
-        self.view.set_ratio(r)
+        self.flipped = False
+        self.swap.setEnabled(self.RATIOS[i][1] not in (None, 1.0))
+        self.view.set_ratio(self._current_ratio())
+
+    def _swap(self):
+        self.flipped = not self.flipped
+        self.view.set_ratio(self._current_ratio())
+
+    def _show_rotated(self):
+        img = self.base.rotate(-self.rot, expand=True) if self.rot else self.base
+        self.view.full = self.full_size[::-1] if self.rot % 180 else self.full_size
+        self.view.set_image(qimage_from_pil(img))
+        self.view.ratio = self._current_ratio()
+        self.view.reset_sel()
 
     def _rotate(self, d):
         self.rot = (self.rot + d) % 360
-        img = self.base.rotate(-self.rot, expand=True)
-        k = self.view.k
-        self.view.set_image(qimage_from_pil(img))
-        self.view.k = k
-        self.view.reset_sel()
+        self._show_rotated()
 
     def _to_spin(self):
-        s = self.view.sel
-        k = self.view.k
-        for box, v in ((self.w, s.width()), (self.h, s.height())):
+        for box, v in zip((self.w, self.h), self.view.out_size()):
             box.blockSignals(True)
-            box.setValue(round(v * k))
+            box.setValue(v)
             box.blockSignals(False)
 
-    def _from_spin(self):
-        k = self.view.k
-        s = QRectF(self.view.sel)
-        s.setWidth(self.w.value() / k)
-        s.setHeight(self.h.value() / k)
-        self.view.sel = s.intersected(QRectF(0, 0, self.view.image.width(), self.view.image.height()))
-        self.view.update()
+    def _from_spin(self, which):
+        v = self.view
+        W, H = v.image.width(), v.image.height()
+        w, h = self.w.value() / v.kx, self.h.value() / v.ky
+        if (self.w.value(), self.h.value()) == v.out_size():
+            return
+        if v.ratio:
+            if which == "w":
+                h = w / v.ratio
+            else:
+                w = h * v.ratio
+            k = min(1.0, W / w, H / h)
+            w, h = w * k, h * k
+        w, h = min(w, W), min(h, H)
+        c = v.sel.center()
+        v.sel = v._inside(QRectF(c.x() - w / 2, c.y() - h / 2, w, h))
+        v.update()
         self._to_spin()
 
     def reset(self):
         self.grp.button(0).setChecked(True)
-        self.view.ratio = None
-        if self.rot:
-            self.rot = 0
-            self.view.set_image(qimage_from_pil(self.base))
-        self.view.reset_sel()
+        self.flipped = False
+        self.swap.setEnabled(False)
+        self.rot = 0
+        self._show_rotated()
+
+    def crop_box(self) -> tuple[int, int, int, int]:
+        """The selection in pixels of the real (rotated) file."""
+        v = self.view
+        fw, fh = v.full
+        w, h = v.out_size()
+        w, h = min(w, fw), min(h, fh)
+        r = self.RATIOS[self.grp.checkedId()][1]
+        if r and r != "orig":           # exact proportions (no 1600×1599)
+            r = 1 / r if self.flipped else r
+            if round(w / r) <= fh:
+                h = max(1, round(w / r))
+            else:
+                w = max(1, round(h * r))
+        x0 = min(max(0, round(v.sel.left() * v.kx)), fw - w)
+        y0 = min(max(0, round(v.sel.top() * v.ky)), fh - h)
+        return x0, y0, x0 + w, y0 + h
 
     def apply(self):
-        s, k, rot, path = self.view.sel, self.view.k, self.rot, self.path
-        fw, fh = (self.full_size[1], self.full_size[0]) if rot % 180 else self.full_size
-        x0, y0 = round(s.left() * k), round(s.top() * k)
-        w, h = round(s.width() * k), round(s.height() * k)
-        # preview → full-size rounding: snap to the image edges when within 3 px
-        if x0 <= 3:
-            w, x0 = w + x0, 0
-        if y0 <= 3:
-            h, y0 = h + y0, 0
-        snap_w = abs(x0 + w - fw) <= 3
-        snap_h = abs(y0 + h - fh) <= 3
-        if snap_w:
-            w = fw - x0
-        if snap_h:
-            h = fh - y0
-        if self.view.ratio:  # exact ratio (no 1600×1599)
-            r = self.view.ratio
-            if snap_h and not snap_w:
-                w = round(h * r)
-            else:
-                h = round(w / r)
-            if y0 + h > fh:
-                h = fh - y0
-                w = round(h * r)
-            if x0 + w > fw:
-                w = fw - x0
-                h = round(w / r)
-        box = (x0, y0, x0 + w, y0 + h)
+        box, rot, path = self.crop_box(), self.rot, self.path
 
         def work():
             im = open_image(path)
@@ -461,9 +512,7 @@ class AddBgWindow(ToolWindow):
     def __init__(self, path, notify):
         super().__init__("Add BG", path, notify, size=(900, 800))
         self.src = open_preview(path, 1600)
-        with Image.open(path) as im:
-            self.full_w = max(im.size) if im.getexif().get(0x0112, 1) in (5, 6, 7, 8) else im.width
-            self.full_size = im.size
+        self.full_size = image_size(path)
         self.colors = PRESETS[0][1]
 
         self.preview = LivePreview()
@@ -522,13 +571,18 @@ class AddBgWindow(ToolWindow):
 
     def _pick(self, cols):
         self.colors = cols
+        self.ang.setEnabled(len(cols) > 1)        # one colour has no direction
         self.render(False)
 
     def _custom(self):
         c = QColorDialog.getColor(QColor(self.colors[0]), self, "Background colour")
         if c.isValid():
-            self.colors = [c.name()]
-            self.render(False)
+            b = self.sw_grp.checkedButton()
+            if b:
+                self.sw_grp.setExclusive(False)
+                b.setChecked(False)
+                self.sw_grp.setExclusive(True)
+            self._pick([c.name()])
 
     def _params(self, scale: float) -> imaging.Background:
         return imaging.Background(colors=self.colors, angle=self.ang.value(),
@@ -560,7 +614,8 @@ class AddBgWindow(ToolWindow):
                                                   Image.BILINEAR if draft else Image.LANCZOS)
             k = max(small.size) / max(full)
             out = imaging.add_background(small, imaging.Background(radius=int(rad * k * fscale), **vals))
-            return qimage_from_pil(out), f"Output  {dims_text(round(out.width / k), round(out.height / k))} px  ·  PNG"
+            size = imaging.background_size(full, imaging.Background(**vals))
+            return qimage_from_pil(out), f"Output  {dims_text(*size)} px  ·  PNG"
         self.worker.submit(job)
 
     def _show(self, _token, res):
@@ -614,10 +669,20 @@ class Shape:
         self.pts: list[QPointF] = pts or []
         self.text = text
 
+    def copy(self) -> "Shape":
+        return Shape(self.kind, self.color, self.width, [QPointF(q) for q in self.pts], self.text)
+
+
+def text_font(s: Shape, scale: float) -> QFont:
+    f = QFont(ui_family(False))
+    f.setPixelSize(max(1, round(s.width * 5 * scale)))
+    f.setBold(True)
+    return f
+
 
 def draw_shape(p: QPainter, s: Shape, map_pt, scale: float):
     pts = [map_pt(q) for q in s.pts]
-    w = max(1.0, s.width * scale)
+    w = s.width * scale
     col = QColor(s.color)
     if s.kind == "Highlight":
         col.setAlpha(110)
@@ -633,7 +698,7 @@ def draw_shape(p: QPainter, s: Shape, map_pt, scale: float):
     elif s.kind == "Arrow" and len(pts) == 2:
         a, b = pts
         ang = math.atan2(b.y() - a.y(), b.x() - a.x())
-        head = max(12.0, w * 4.2)
+        head = w * 4.2
         base = QPointF(b.x() - head * 0.8 * math.cos(ang), b.y() - head * 0.8 * math.sin(ang))
         p.drawLine(a, base)
         left = QPointF(b.x() - head * math.cos(ang - 0.42), b.y() - head * math.sin(ang - 0.42))
@@ -646,25 +711,22 @@ def draw_shape(p: QPainter, s: Shape, map_pt, scale: float):
     elif s.kind == "Ellipse" and len(pts) == 2:
         p.drawEllipse(QRectF(pts[0], pts[1]).normalized())
     elif s.kind == "Text" and pts:
-        f = QFont(ui_family(False))
-        f.setPixelSize(max(8, int(s.width * 5 * scale)))
-        f.setBold(True)
-        p.setFont(f)
+        f = text_font(s, scale)
         # outline for legibility on any background
         outline = QPainterPath()
         outline.addText(pts[0], f, s.text)
         lum = col.red() * 0.3 + col.green() * 0.59 + col.blue() * 0.11
-        p.setPen(QPen(QColor(0, 0, 0, 160) if lum > 128 else QColor(255, 255, 255, 190), max(2.0, w * 0.6)))
+        p.setPen(QPen(QColor(0, 0, 0, 160) if lum > 128 else QColor(255, 255, 255, 190), w * 0.6))
         p.drawPath(outline)
         p.fillPath(outline, col)
     elif s.kind == "Step" and pts:
-        r = max(10.0, s.width * 3.2 * scale)
+        r = s.width * 3.2 * scale
         c = pts[0]
-        p.setPen(QPen(QColor(255, 255, 255), max(1.5, r * 0.12)))
+        p.setPen(QPen(QColor(255, 255, 255), r * 0.12))
         p.setBrush(col)
         p.drawEllipse(c, r, r)
         f = QFont(ui_family(False))
-        f.setPixelSize(int(r * 1.15))
+        f.setPixelSize(max(1, round(r * 1.15)))
         f.setBold(True)
         p.setFont(f)
         lum = col.red() * 0.3 + col.green() * 0.59 + col.blue() * 0.11
@@ -673,143 +735,343 @@ def draw_shape(p: QPainter, s: Shape, map_pt, scale: float):
 
 
 class AnnotateView(ImageView):
+    """Draw with the chosen tool; with "Move", click something already drawn to drag it, pull its
+    end points, recolour it, delete it, or double-click a text to change it."""
+
     def __init__(self, image: QImage, owner: "AnnotateWindow"):
         super().__init__(image)
         self.owner = owner
         self.shapes: list[Shape] = []
-        self.redo_stack: list[Shape] = []
+        self.sel: Shape | None = None
         self.cur: Shape | None = None
         self.editor: QLineEdit | None = None
+        self._undo: list[list[Shape]] = []
+        self._redo: list[list[Shape]] = []
+        self._drag: tuple | None = None        # (what, index, start point, original points)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.CrossCursor)
 
+    # ---- history: whole states, so moves, deletions and recolouring undo too
+    def checkpoint(self):
+        self._undo.append([s.copy() for s in self.shapes])
+        del self._undo[:-100]
+        self._redo.clear()
+
+    def _swap_state(self, src: list, dst: list):
+        self._commit_text()
+        if src:
+            dst.append([s.copy() for s in self.shapes])
+            self.shapes = src.pop()
+            self.sel = None
+            self.update()
+
+    def undo(self):
+        self._swap_state(self._undo, self._redo)
+
+    def redo(self):
+        self._swap_state(self._redo, self._undo)
+
     def next_step(self) -> int:
-        return sum(1 for s in self.shapes if s.kind == "Step") + 1
+        return max((int(s.text) for s in self.shapes if s.kind == "Step"), default=0) + 1
+
+    # ---- text
+    def _open_editor(self, pt: QPointF, color, width: float, text: str = "", old: Shape | None = None):
+        ed = QLineEdit(text, self)
+        ed.setPlaceholderText("Type, then Enter")
+        w = self.to_widget(pt)
+        ed.resize(240, 28)
+        ed.move(int(min(max(0, w.x() - 4), max(0, self.width() - 240))), int(min(max(0, w.y() - 21), self.height() - 28)))
+        ed.show()
+        ed.setFocus()
+        ed.selectAll()
+        ed.returnPressed.connect(self._commit_text)
+        self.editor, self._pending = ed, (pt, color, width, old)
 
     def _commit_text(self):
         ed = self.editor
         if ed is None:
             return
         self.editor = None
-        text = ed.text().strip()
-        if text:
-            self.add(Shape("Text", ed.property("color"), ed.property("w"), [ed.property("pt")], text))
+        text, (pt, color, width, old) = ed.text().strip(), self._pending
         ed.deleteLater()
+        if old is not None and old in self.shapes:
+            if text != old.text:
+                self.checkpoint()
+                if text:
+                    old.text = text
+                else:
+                    self.shapes.remove(old)
+        elif text:
+            self.add(Shape("Text", color, width, [pt], text))
+        self.update()
 
     def add(self, s: Shape):
+        self.checkpoint()
         self.shapes.append(s)
-        self.redo_stack.clear()
         self.update()
+
+    def delete_selected(self):
+        if self.sel in self.shapes:
+            self.checkpoint()
+            self.shapes.remove(self.sel)
+            self.sel = None
+            self.update()
+
+    def restyle_selected(self, color=None, width: float | None = None, record=True):
+        if self.sel is None:
+            return
+        if record:
+            self.checkpoint()
+        if color is not None:
+            self.sel.color = QColor(color)
+        if width is not None:
+            self.sel.width = width
+        self.update()
+
+    # ---- picking
+    def _bounds(self, s: Shape) -> QRectF:
+        """What the shape covers on the widget."""
+        k = self.scale()
+        pts = [self.to_widget(q) for q in s.pts]
+        if s.kind == "Text":
+            f = text_font(s, k)
+            fm = QFontMetricsF(f)
+            return QRectF(pts[0].x(), pts[0].y() - fm.ascent(), fm.horizontalAdvance(s.text), fm.height())
+        r = QPolygonF(pts).boundingRect()
+        pad = s.width * 3.2 * k + 2 if s.kind == "Step" else s.width * k * (2 if s.kind == "Highlight" else .5) + 3
+        return r.adjusted(-pad, -pad, pad, pad)
+
+    def _pick(self, pos: QPointF) -> Shape | None:
+        k = self.scale()
+        for s in reversed(self.shapes):
+            if not self._bounds(s).adjusted(-4, -4, 4, 4).contains(pos):
+                continue
+            if s.kind in ("Text", "Step", "Rect", "Ellipse"):
+                return s
+            pts = [self.to_widget(q) for q in s.pts]
+            reach = max(8.0, s.width * k * (2 if s.kind == "Highlight" else .5) + 5)
+            if any(_seg_dist(pos, a, b) <= reach for a, b in zip(pts, pts[1:])):
+                return s
+        return None
+
+    def _grip(self, pos: QPointF) -> int | None:
+        if self.sel is None or self.sel.kind not in ("Arrow", "Rect", "Ellipse"):
+            return None
+        for i, q in enumerate(self.sel.pts):
+            d = self.to_widget(q) - pos
+            if math.hypot(d.x(), d.y()) <= 11:
+                return i
+        return None
+
+    # ---- mouse / keyboard
+    @staticmethod
+    def _constrain(kind: str, a: QPointF, p: QPointF) -> QPointF:
+        """Shift: squares, circles, and lines in 45° steps."""
+        dx, dy = p.x() - a.x(), p.y() - a.y()
+        if kind == "Arrow":
+            n, ang = math.hypot(dx, dy), round(math.atan2(dy, dx) / (math.pi / 4)) * math.pi / 4
+            return QPointF(a.x() + n * math.cos(ang), a.y() + n * math.sin(ang))
+        n = max(abs(dx), abs(dy))
+        return QPointF(a.x() + math.copysign(n, dx), a.y() + math.copysign(n, dy))
 
     def mousePressEvent(self, e):
         self._commit_text()
-        if e.button() != Qt.LeftButton or not self.target_rect().contains(e.position()):
+        self.setFocus()
+        if e.button() != Qt.LeftButton:
             return
-        o = self.owner
-        p = self.to_image(e.position())
-        width = o.stroke.value() / self.scale()  # keep on-screen thickness consistent
+        o, pos = self.owner, e.position()
+        p = self.to_image(pos)
+        if o.tool == "Move":
+            g = self._grip(pos)
+            if g is None:
+                self.sel = self._pick(pos)
+                if self.sel is not None:
+                    o.show_style(self.sel)
+            if self.sel is not None:
+                self._drag = (g, p, [QPointF(q) for q in self.sel.pts], [s.copy() for s in self.shapes])
+            self.update()
+            return
+        if not self.target_rect().contains(pos):
+            return
+        width = o.stroke.value() / self.base_scale()
         if o.tool == "Text":
-            ed = QLineEdit(self)
-            ed.setPlaceholderText("Type, then Enter")
-            ed.setProperty("pt", p)
-            ed.setProperty("color", o.color)
-            ed.setProperty("w", width)
-            ed.move(int(e.position().x()), int(e.position().y()) - 16)
-            ed.resize(220, 30)
-            ed.show()
-            ed.setFocus()
-            ed.returnPressed.connect(self._commit_text)
-            self.editor = ed
-            return
-        if o.tool == "Step":
+            self._open_editor(p, o.color, width)
+        elif o.tool == "Step":
             self.add(Shape("Step", o.color, width, [p], str(self.next_step())))
-            return
-        self.cur = Shape(o.tool, o.color, width, [p, p] if o.tool not in ("Pen", "Highlight") else [p])
+        else:
+            self.cur = Shape(o.tool, o.color, width, [p, p] if o.tool not in ("Pen", "Highlight") else [p])
+
+    def base_scale(self) -> float:
+        """Points per picture pixel at "fit": stroke width must not depend on the zoom."""
+        return (self.scale() or 1) / self.zoom
 
     def mouseMoveEvent(self, e):
-        if not self.cur:
-            return
-        p = self.clamp_image(self.to_image(e.position()))
-        if self.cur.kind in ("Pen", "Highlight"):
-            self.cur.pts.append(p)
+        pos, shift = e.position(), bool(e.modifiers() & Qt.ShiftModifier)
+        p = self.clamp_image(self.to_image(pos))
+        if self.cur:
+            if self.cur.kind in ("Pen", "Highlight"):
+                self.cur.pts.append(p)
+            else:
+                self.cur.pts[1] = self._constrain(self.cur.kind, self.cur.pts[0], p) if shift else p
+        elif self._drag and self.sel is not None:
+            g, start, pts, _ = self._drag
+            if g is None:
+                d = self.to_image(pos) - start
+                self.sel.pts = [q + d for q in pts]
+            else:
+                self.sel.pts[g] = self._constrain(self.sel.kind, pts[1 - g], p) if shift else p
         else:
-            self.cur.pts[1] = p
+            if self.owner.tool == "Move":
+                self.setCursor(Qt.PointingHandCursor if self._grip(pos) is not None
+                               else Qt.SizeAllCursor if self._pick(pos) else Qt.ArrowCursor)
+            return
         self.update()
 
     def mouseReleaseEvent(self, e):
         if self.cur:
-            self.add(self.cur)
-            self.cur = None
+            s, self.cur = self.cur, None
+            r = QPolygonF([self.to_widget(q) for q in s.pts]).boundingRect()
+            if s.kind in ("Pen", "Highlight") or max(r.width(), r.height()) > 4:    # not a stray click
+                if len(s.pts) == 1:
+                    s.pts.append(s.pts[0] + QPointF(0.01, 0))      # a dot
+                self.add(s)
+            self.update()
+        elif self._drag:
+            _, _, pts, before = self._drag
+            if self.sel is not None and self.sel.pts != pts:
+                self._undo.append(before)
+                self._redo.clear()
+            self._drag = None
+
+    def mouseDoubleClickEvent(self, e):
+        s = self._pick(e.position())
+        if self.owner.tool == "Move" and s is not None and s.kind == "Text":
+            self._drag = None
+            self._open_editor(s.pts[0], s.color, s.width, s.text, s)
+        else:
+            self.mousePressEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.sel is not None:
+            self.delete_selected()
+        elif e.key() == Qt.Key_Escape and (self.editor is not None or self.sel is not None):
+            if self.editor is not None:
+                self.editor.deleteLater()
+                self.editor = None
+            self.sel = None
+            self.update()
+        else:
+            super().keyPressEvent(e)
 
     def paint_overlay(self, p, t):
         s = self.scale()
+        p.save()
+        p.setClipRect(t)              # what sticks out of the picture is not saved either
         for sh in self.shapes + ([self.cur] if self.cur else []):
             draw_shape(p, sh, self.to_widget, s)
+        p.restore()
+        if self.sel in self.shapes and self.owner.tool == "Move":
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(theme.accent(), 1.2, Qt.DashLine))
+            p.drawRoundedRect(self._bounds(self.sel), 4, 4)
+            if self.sel.kind in ("Arrow", "Rect", "Ellipse"):
+                for q in self.sel.pts:
+                    handle(p, self.to_widget(q))
+
+
+def _seg_dist(p: QPointF, a: QPointF, b: QPointF) -> float:
+    dx, dy = b.x() - a.x(), b.y() - a.y()
+    n = dx * dx + dy * dy
+    k = 0.0 if n == 0 else min(1.0, max(0.0, ((p.x() - a.x()) * dx + (p.y() - a.y()) * dy) / n))
+    return math.hypot(p.x() - a.x() - k * dx, p.y() - a.y() - k * dy)
 
 
 class AnnotateWindow(ToolWindow):
     tool_name = "Annotate"
-    TOOLS = ["Arrow", "Rect", "Ellipse", "Pen", "Highlight", "Text", "Step"]
+    TOOLS = ["Move", "Arrow", "Rect", "Ellipse", "Pen", "Highlight", "Text", "Step"]
     COLORS = ["#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#007aff", "#af52de", "#ffffff", "#000000"]
 
     def __init__(self, path, notify):
-        super().__init__("Annotate", path, notify, size=(900, 720))
-        pv = open_preview(path, 1600)
-        with Image.open(path) as im:
-            full = im.size if im.getexif().get(0x0112, 1) not in (5, 6, 7, 8) else im.size[::-1]
-        self.k = full[0] / pv.width
+        super().__init__("Annotate", path, notify, size=(900, 740))
         self.tool, self.color = "Arrow", self.COLORS[0]
-        self.view = AnnotateView(qimage_from_pil(pv), self)
+        self.view = AnnotateView(qimage_from_pil(open_preview(path, PREVIEW)), self)
         self.body.addWidget(self.view, 1)
 
-        row, grp = toggle_row(["Arrow", "Box", "Circle", "Pen", "Marker", "Text", "Step"])
-        grp.idClicked.connect(lambda i: setattr(self, "tool", self.TOOLS[i]))
-        undo = QPushButton("Undo")
-        undo.clicked.connect(self.undo)
-        redo = QPushButton("Redo")
-        redo.clicked.connect(self.redo)
-        QShortcut(QKeySequence.Undo, self, activated=self.undo)
-        QShortcut(QKeySequence.Redo, self, activated=self.redo)
-        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.redo)
-        row.addWidget(undo)
-        row.addSpacing(6)
-        row.addWidget(redo)
+        row, self.tgrp = toggle_row(["Move", "Arrow", "Box", "Circle", "Pen", "Marker", "Text", "Step"], 1)
+        self.tgrp.idClicked.connect(self._tool)
+        for text, fn in (("Delete", self.view.delete_selected), ("Undo", self.view.undo), ("Redo", self.view.redo)):
+            b = QPushButton(text)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(fn)
+            row.addSpacing(6)
+            row.addWidget(b)
+            if text == "Delete":
+                self.del_btn = b
+                b.setVisible(False)
+        QShortcut(QKeySequence.Undo, self, activated=self.view.undo)
+        QShortcut(QKeySequence.Redo, self, activated=self.view.redo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.view.redo)
         self.body.addLayout(row)
 
         crow = QHBoxLayout()
         crow.setSpacing(6)
-        cgrp = QButtonGroup(self)
+        self.cgrp = QButtonGroup(self)
         for i, c in enumerate(self.COLORS):
             b = theme.Swatch([c])
             b.setChecked(i == 0)
-            b.clicked.connect(lambda _=False, c=c: setattr(self, "color", c))
-            cgrp.addButton(b)
+            b.clicked.connect(lambda _=False, c=c: self._color(c))
+            self.cgrp.addButton(b, i)
             crow.addWidget(b)
         crow.addSpacing(16)
         crow.addWidget(QLabel("Size"))
         self.stroke = slider(1, 20, 4)
         self.stroke.setFixedWidth(160)
+        self.stroke.sliderPressed.connect(lambda: self.view.sel is not None and self.view.checkpoint())
+        self.stroke.valueChanged.connect(
+            lambda v: self.view.restyle_selected(width=v / self.view.base_scale(), record=False))
         crow.addWidget(self.stroke)
         crow.addStretch(1)
+        self.hint = tip("")
+        crow.addWidget(self.hint)
         self.body.addLayout(crow)
         self.body.addLayout(self.footer("Save", self.save))
+        self._tool(1)
 
-    def undo(self):
-        if self.view.shapes:
-            self.view.redo_stack.append(self.view.shapes.pop())
-            self.view.update()
+    def _tool(self, i):
+        self.view._commit_text()
+        self.tool = self.TOOLS[i]
+        moving = self.tool == "Move"
+        self.del_btn.setVisible(moving)
+        if not moving:
+            self.view.sel = None
+        self.view.setCursor(Qt.ArrowCursor if moving else Qt.IBeamCursor if self.tool == "Text" else Qt.CrossCursor)
+        self.hint.setText({"Move": "Drag to move · ⌫ deletes · double-click edits text",
+                           "Text": "Click where the text should go", "Step": "Click to place the next number",
+                           "Arrow": "Drag from tail to tip · Shift: straight", "Rect": "Drag · Shift: square",
+                           "Ellipse": "Drag · Shift: circle"}.get(self.tool, "Draw freely"))
+        self.view.update()
 
-    def redo(self):
-        if self.view.redo_stack:
-            self.view.shapes.append(self.view.redo_stack.pop())
-            self.view.update()
+    def _color(self, c):
+        self.color = c
+        self.view.restyle_selected(color=c)
+
+    def show_style(self, s: Shape):
+        """Selecting a shape shows its colour and size in the controls."""
+        name = s.color.name()
+        if name in self.COLORS:
+            self.color = name
+            self.cgrp.button(self.COLORS.index(name)).setChecked(True)
+        self.stroke.blockSignals(True)
+        self.stroke.setValue(round(s.width * self.view.base_scale()))
+        self.stroke.blockSignals(False)
 
     def save(self):
         self.view._commit_text()
-        shapes = list(self.view.shapes)
+        shapes = [s.copy() for s in self.view.shapes]
         if not shapes:
             self.close()
             return
-        k, path = self.k, self.path
+        path, pw, ph = self.path, self.view.image.width(), self.view.image.height()
         counts: dict[str, int] = {}
         for s in shapes:
             counts[s.kind] = counts.get(s.kind, 0) + 1
@@ -818,12 +1080,13 @@ class AnnotateWindow(ToolWindow):
         extra = ", ".join(f"{n} {names[t]}{'s' if n > 1 else ''}" for t, n in counts.items())
 
         def work():
-            img = qimage_from_pil(open_image(path).convert("RGBA"))
+            img = qimage_from_pil(open_image(path))
+            kx, ky = img.width() / pw, img.height() / ph
             p = QPainter(img)
             p.setRenderHint(QPainter.Antialiasing)
             p.setRenderHint(QPainter.TextAntialiasing)
             for sh in shapes:
-                draw_shape(p, sh, lambda q: QPointF(q.x() * k, q.y() * k), k)
+                draw_shape(p, sh, lambda q: QPointF(q.x() * kx, q.y() * ky), kx)
             p.end()
             return [imaging.save_like(pil_from_qimage(img), path, "Annotated")]
         self.run(work, "Saving annotations…", extra)
@@ -831,36 +1094,132 @@ class AnnotateWindow(ToolWindow):
 
 # ================================================================ REDACT
 class RedactView(ImageView):
+    """Drag over something to hide it. Areas stay adjustable: click one to move it, pull its
+    corners, or delete it."""
+
     def __init__(self, image: QImage, owner: "RedactWindow"):
         super().__init__(image)
         self.owner = owner
         self.rects: list[QRectF] = []
-        self.cur: QRectF | None = None
-        self._a = QPointF()
+        self.sel: int | None = None
+        self._undo: list[list[QRectF]] = []
+        self._redo: list[list[QRectF]] = []
+        self._drag: tuple | None = None       # (mode, start point, original rect, state before)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.CrossCursor)
 
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and self.target_rect().contains(e.position()):
-            self._a = self.clamp_image(self.to_image(e.position()))
-            self.cur = QRectF(self._a, self._a)
+    def _state(self) -> list[QRectF]:
+        return [QRectF(r) for r in self.rects]
 
-    def mouseMoveEvent(self, e):
-        if self.cur is not None:
-            self.cur = QRectF(self._a, self.clamp_image(self.to_image(e.position()))).normalized()
+    def _swap_state(self, src, dst):
+        if src:
+            dst.append(self._state())
+            self.rects = src.pop()
+            self.sel = None
+            self.owner.refresh()
             self.update()
 
-    def mouseReleaseEvent(self, e):
-        if self.cur is not None and self.cur.width() > 2 and self.cur.height() > 2:
-            self.rects.append(self.cur)
+    def undo(self):
+        self._swap_state(self._undo, self._redo)
+
+    def redo(self):
+        self._swap_state(self._redo, self._undo)
+
+    def _remember(self, state):
+        self._undo.append(state)
+        self._redo.clear()
+
+    def delete_selected(self):
+        if self.sel is not None:
+            self._remember(self._state())
+            self.rects.pop(self.sel)
+            self.sel = None
             self.owner.refresh()
-        self.cur = None
+            self.update()
+
+    def _corner(self, pos: QPointF) -> str | None:
+        if self.sel is None:
+            return None
+        r = self.rect_to_widget(self.rects[self.sel])
+        for k, q in (("br", r.bottomRight()), ("tl", r.topLeft()), ("tr", r.topRight()), ("bl", r.bottomLeft())):
+            if math.hypot(q.x() - pos.x(), q.y() - pos.y()) <= 11:
+                return k
+        return None
+
+    def _at(self, p: QPointF) -> int | None:
+        return next((i for i in range(len(self.rects) - 1, -1, -1) if self.rects[i].contains(p)), None)
+
+    def mousePressEvent(self, e):
+        self.setFocus()
+        if e.button() != Qt.LeftButton:
+            return
+        p, before = self.clamp_image(self.to_image(e.position())), self._state()
+        k = self._corner(e.position())
+        if k:
+            r = self.rects[self.sel]
+            fixed = {"br": r.topLeft(), "tl": r.bottomRight(), "tr": r.bottomLeft(), "bl": r.topRight()}[k]
+            self._drag = ("size", fixed, QRectF(r), before)
+        elif (i := self._at(self.to_image(e.position()))) is not None:
+            self.sel = i
+            self._drag = ("move", p, QRectF(self.rects[i]), before)
+        elif self.target_rect().contains(e.position()):
+            self.rects.append(QRectF(p, p))
+            self.sel = len(self.rects) - 1
+            self._drag = ("size", p, QRectF(p, p), before)
+        else:
+            self.sel = None
         self.update()
 
+    def mouseMoveEvent(self, e):
+        if self._drag is None:
+            k = self._corner(e.position())
+            self.setCursor((Qt.SizeFDiagCursor if k in ("br", "tl") else Qt.SizeBDiagCursor) if k
+                           else Qt.SizeAllCursor if self._at(self.to_image(e.position())) is not None else Qt.CrossCursor)
+            return
+        mode, a, r0, _ = self._drag
+        p = self.clamp_image(self.to_image(e.position()))
+        if mode == "size":
+            r = QRectF(a, p).normalized()
+        else:
+            r = r0.translated(p - a)
+            r.moveLeft(min(max(r.left(), 0), self.image.width() - r.width()))
+            r.moveTop(min(max(r.top(), 0), self.image.height() - r.height()))
+        self.rects[self.sel] = r
+        self.owner.refresh()
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is None:
+            return
+        _, _, _, before = self._drag
+        self._drag = None
+        r = self.rects[self.sel]
+        if r.width() * self.scale() < 4 or r.height() * self.scale() < 4:       # a stray click
+            self.rects, self.sel = before, None
+        elif self.rects != before:
+            self._remember(before)
+        self.owner.refresh()
+        self.update()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.delete_selected()
+        elif e.key() == Qt.Key_Escape and self.sel is not None:
+            self.sel = None
+            self.update()
+        else:
+            super().keyPressEvent(e)
+
     def paint_overlay(self, p, t):
-        if self.cur is not None:
-            p.setPen(QPen(QColor("#ff5f6d"), 1.5, Qt.DashLine))
-            p.setBrush(QColor(0, 0, 0, 90))
-            p.drawRect(self.rect_to_widget(self.cur))
+        for i, r in enumerate(self.rects):
+            w = self.rect_to_widget(r)
+            on = i == self.sel
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(theme.accent() if on else QColor(255, 255, 255, 120), 1.5 if on else 1))
+            p.drawRect(w)
+            if on:
+                for q in (w.topLeft(), w.topRight(), w.bottomLeft(), w.bottomRight()):
+                    handle(p, q)
 
 
 class RedactWindow(ToolWindow):
@@ -868,44 +1227,49 @@ class RedactWindow(ToolWindow):
     MODES = ["Black box", "Pixelate", "Blur"]
 
     def __init__(self, path, notify):
-        super().__init__("Redact", path, notify)
-        self.base = open_preview(path, 1400)
-        with Image.open(path) as im:
-            full = im.size if im.getexif().get(0x0112, 1) not in (5, 6, 7, 8) else im.size[::-1]
-        self.k = full[0] / self.base.width
+        super().__init__("Redact", path, notify, size=(860, 740))
+        self.base = open_preview(path, PREVIEW)
+        fw, fh = image_size(path)
+        self.kx, self.ky = fw / self.base.width, fh / self.base.height
         self.view = RedactView(qimage_from_pil(self.base), self)
         self.body.addWidget(self.view, 1)
-        self.hint = QLabel("Drag over anything you want hidden. It's burned into the pixels — it can't be undone in the copy.")
-        self.hint.setObjectName("dim")
-        self.body.addWidget(self.hint)
         row, self.mode = toggle_row(self.MODES)
         self.mode.idClicked.connect(lambda _: self.refresh())
-        undo = QPushButton("Undo")
-        undo.clicked.connect(self.undo)
-        QShortcut(QKeySequence.Undo, self, activated=self.undo)
-        row.addWidget(undo)
+        for text, fn in (("Delete", self.view.delete_selected), ("Undo", self.view.undo), ("Redo", self.view.redo)):
+            b = QPushButton(text)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(fn)
+            row.addSpacing(6)
+            row.addWidget(b)
+        QShortcut(QKeySequence.Undo, self, activated=self.view.undo)
+        QShortcut(QKeySequence.Redo, self, activated=self.view.redo)
         self.body.addLayout(row)
+        self.body.addWidget(tip("Drag over what you want hidden, then move or resize the area if needed. "
+                                "In the saved copy it can’t be undone."))
         self.body.addLayout(self.footer("Save", self.save))
+        self.worker = LatestWorker(self)
+        self.worker.result.connect(lambda _t, img: self.view.set_image(img))
 
     def _mode(self):
         return ["black", "pixelate", "blur"][self.mode.checkedId()]
 
-    def _boxes(self, k: float):
-        return [tuple(round(v * k) for v in (r.left(), r.top(), r.right(), r.bottom())) for r in self.view.rects]
+    def _boxes(self, kx: float, ky: float):
+        """Areas in pixels, rounded outwards: nothing at the edge of an area may stay readable."""
+        return [(math.floor(r.left() * kx), math.floor(r.top() * ky), math.ceil(r.right() * kx), math.ceil(r.bottom() * ky))
+                for r in self.view.rects if r.width() > 0 and r.height() > 0]
 
     def refresh(self):
-        im = imaging.redact(self.base, self._boxes(1.0), self._mode())
-        self.view.set_image(qimage_from_pil(im))
+        base, boxes, mode, scale = self.base, self._boxes(1.0, 1.0), self._mode(), 1 / self.kx
+        self.worker.submit(lambda: qimage_from_pil(imaging.redact(base, boxes, mode, scale)))
         n = len(self.view.rects)
         self.subtitle.setText(f"{self.path.name}  ·  {n} area{'s' if n != 1 else ''} hidden" if n else self.path.name)
 
-    def undo(self):
-        if self.view.rects:
-            self.view.rects.pop()
-            self.refresh()
+    def closeEvent(self, e):
+        self.worker.close()
+        super().closeEvent(e)
 
     def save(self):
-        boxes, mode, path = self._boxes(self.k), self._mode(), self.path
+        boxes, mode, path = self._boxes(self.kx, self.ky), self._mode(), self.path
         if not boxes:
             self.close()
             return
@@ -928,8 +1292,7 @@ class EditWindow(ToolWindow):
     def __init__(self, path, notify):
         super().__init__("Edit", path, notify, size=(920, 820))
         self.src = open_preview(path, 2000)           # decoded once; every frame resamples from it
-        with Image.open(path) as im:
-            self.full_size = im.size if im.getexif().get(0x0112, 1) not in (5, 6, 7, 8) else im.size[::-1]
+        self.full_size = image_size(path)
         self.adj = imaging.Adjust()
         self.comparing = False
         self._bases: dict[tuple[int, int, bool], Image.Image] = {}   # resized sources (worker thread only)
@@ -970,10 +1333,9 @@ class EditWindow(ToolWindow):
         row.addSpacing(6)
         row.addWidget(self.gray)
         row.addStretch(1)
-        cmp_btn = QPushButton("Hold to compare")
-        cmp_btn.pressed.connect(lambda: self._compare(True))
-        cmp_btn.released.connect(lambda: self._compare(False))
-        row.addWidget(cmp_btn)
+        self.preview.held.connect(self._compare)
+        self.preview.setToolTip("Hold the mouse button to see the original")
+        row.addWidget(tip("Hold the picture to see the original"))
         self.body.addLayout(row)
         self.body.addLayout(self.footer("Save", self.save, self.reset))
 
@@ -989,7 +1351,7 @@ class EditWindow(ToolWindow):
 
     def render(self, draft: bool = False):
         tw, th = self.preview.target_px()
-        src, comparing = self.src, self.comparing
+        src, comparing, full_long = self.src, self.comparing, max(self.full_size)
         adj = dataclasses.replace(self._collect(False))
         bases = self._bases
 
@@ -1008,7 +1370,8 @@ class EditWindow(ToolWindow):
                 if len(bases) > 4:
                     bases.clear()
                 bases[key] = base
-            out = base if comparing else imaging.apply_adjust(base, adj)
+            look = imaging.Adjust(rotate=adj.rotate, flip_h=adj.flip_h, flip_v=adj.flip_v) if comparing else adj
+            out = imaging.apply_adjust(base, look, scale=max(base.size) / full_long)
             return qimage_from_pil(out)
         self.worker.submit(job)
 
@@ -1039,7 +1402,8 @@ class EditWindow(ToolWindow):
         self.render(False)
 
     def _flip(self, axis):
-        if axis == "h":
+        # flips are stored before the rotation: on a picture turned sideways the axes swap
+        if (axis == "h") != bool(self.adj.rotate % 180):
             self.adj.flip_h = not self.adj.flip_h
         else:
             self.adj.flip_v = not self.adj.flip_v
@@ -1180,174 +1544,152 @@ class MetadataWindow(ToolWindow):
 
 # ================================================================ COMPRESS
 class CompressWindow(ToolWindow):
+    """Whole picture, before and after, with a divider to drag. An approximate result (from a
+    reduced copy) follows the slider at once; then the real file is encoded in the background, so
+    the picture and the size shown are exactly what will be saved."""
+
     tool_name = "Compress"
     SIDES = [("Original size", None), ("Max 3840 px", 3840), ("Max 2560 px", 2560),
              ("Max 1920 px", 1920), ("Max 1280 px", 1280), ("Max 800 px", 800)]
     TARGETS = [("2 MB", 2_000_000), ("1 MB", 1_000_000), ("500 KB", 500_000), ("200 KB", 200_000), ("100 KB", 100_000)]
+    DRAFT = 900
 
     def __init__(self, paths, notify):
-        super().__init__("Compress", paths, notify, size=(640, 580))
+        super().__init__("Compress", paths, notify, size=(860, 760))
         self.orig_total = sum(file_size(p) for p in self.paths)
-        self.pv = open_preview(self.path, 1600)
-        with Image.open(self.path) as im:
-            self.full_px = im.width * im.height
-            self.full_long = max(im.size)
+        self.orig1 = file_size(self.path)
+        self.pv = open_preview(self.path, PREVIEW)
+        self.small = self.pv.copy()
+        self.small.thumbnail((self.DRAFT, self.DRAFT), Image.LANCZOS)
+        self.full_long = max(image_size(self.path))
+        self._full: Image.Image | None = None      # decoded on the exact worker, once
 
-        row, self.mode = toggle_row(["Quality", "Target size"])
-        self.body.addLayout(row)
+        self.view = CompareView(qimage_from_pil(self.pv), ("Original", "Compressed"))
+        self.body.addWidget(self.view, 1)
 
-        self.q_box = QWidget()
-        g = QGridLayout(self.q_box)
-        g.setContentsMargins(0, 0, 0, 0)
-        self.q = slider(10, 95, 72)
-        slider_row(g, 0, "Quality", self.q, lambda v: f"{v}")
-        self.body.addWidget(self.q_box)
-
-        self.t_box = QWidget()
-        tl = QHBoxLayout(self.t_box)
-        tl.setContentsMargins(0, 0, 0, 0)
-        tl.setSpacing(0)
-        tl.addWidget(QLabel("Make each file under"))
-        tl.addSpacing(12)
-        self.tgrp = QButtonGroup(self)
-        cells = []
-        for i, (lbl, _) in enumerate(self.TARGETS):
-            b = theme.SegButton(lbl)
-            b.setChecked(i == 2)
-            self.tgrp.addButton(b, i)
-            tl.addWidget(b)
-            cells.append(b)
-        theme.SegButton.link(cells)
-        tl.addStretch(1)
-        self.t_box.setVisible(False)
-        self.body.addWidget(self.t_box)
-
-        g2 = QGridLayout()
-        g2.addWidget(QLabel("Size"), 0, 0)
-        self.side = QComboBox()
-        for name, _ in self.SIDES:
-            self.side.addItem(name)
-        g2.addWidget(self.side, 0, 1, Qt.AlignLeft)
-        g2.setColumnStretch(2, 1)
-        g2.setHorizontalSpacing(12)
-        self.webp = QCheckBox("Convert to WebP (usually the smallest)")
-        g2.addWidget(self.webp, 1, 1)
-        self.body.addLayout(g2)
-
-        # before / after at 100%: one image pixel per screen pixel (Retina-aware), so artefacts are real
-        pr = QHBoxLayout()
-        self.before = PixFrame()
-        self.after = PixFrame()
-        for lab, cap in ((self.before, "Original"), (self.after, "Compressed")):
-            col = QVBoxLayout()
-            lab.setFixedSize(self.BOX_W, self.BOX_H)
-            c = QLabel(cap)
-            c.setObjectName("dim")
-            col.addWidget(lab)
-            col.addWidget(c, 0, Qt.AlignHCenter)
-            pr.addLayout(col)
-        self.body.addLayout(pr)
-
+        res = QHBoxLayout()
         self.est = QLabel()
         self.est.setObjectName("big")
         self.saving = QLabel()
         self.saving.setObjectName("good")
-        self.body.addWidget(self.est)
-        self.body.addWidget(self.saving)
-        self.body.addStretch(1)
+        res.addWidget(self.est)
+        res.addSpacing(12)
+        res.addWidget(self.saving)
+        res.addStretch(1)
+        res.addWidget(tip("Drag the divider · pinch to zoom"))
+        self.body.addLayout(res)
+
+        top = QHBoxLayout()
+        row, self.mode = toggle_row(["Quality", "Target size"])
+        top.addLayout(row)
+        self.q_box = QWidget()
+        g = QGridLayout(self.q_box)
+        g.setContentsMargins(0, 0, 0, 0)
+        self.q = slider(10, 95, 72)
+        slider_row(g, 0, "", self.q, lambda v: f"{v}")
+        top.addWidget(self.q_box, 1)
+        self.t_box = QWidget()
+        tl = QHBoxLayout(self.t_box)
+        tl.setContentsMargins(0, 0, 0, 0)
+        trow, self.tgrp = toggle_row([n for n, _ in self.TARGETS], 2)
+        tl.addWidget(QLabel("Each file under"))
+        tl.addLayout(trow)
+        self.t_box.setVisible(False)
+        top.addWidget(self.t_box, 1)
+        self.body.addLayout(top)
+
+        opts = QHBoxLayout()
+        opts.addWidget(QLabel("Dimensions"))
+        self.side = QComboBox()
+        for name, _ in self.SIDES:
+            self.side.addItem(name)
+        opts.addWidget(self.side)
+        opts.addSpacing(16)
+        self.webp = QCheckBox("Convert to WebP (usually the smallest)")
+        opts.addWidget(self.webp)
+        opts.addStretch(1)
+        self.body.addLayout(opts)
         label = "Compress" if len(self.paths) == 1 else f"Compress {len(self.paths)} files"
         self.body.addLayout(self.footer(label, self.save))
 
-        self._timer = QTimer(self, singleShot=True, interval=60, timeout=self.estimate)
-        self.q.valueChanged.connect(lambda _: self._timer.start())
-        self.side.currentIndexChanged.connect(lambda _: self._timer.start())
-        self.webp.toggled.connect(lambda _: self._timer.start())
-        self.tgrp.idClicked.connect(lambda _: self._timer.start())
+        self._rev = 0
+        self.quick = LatestWorker(self)
+        self.quick.result.connect(self._show)
+        self.exact = LatestWorker(self)
+        self.exact.result.connect(self._show)
+        self._settle = QTimer(self, singleShot=True, interval=220, timeout=self._start_exact)
+        for sig in (self.q.valueChanged, self.side.currentIndexChanged, self.webp.toggled, self.tgrp.idClicked):
+            sig.connect(self.estimate)
         self.mode.idClicked.connect(self._mode)
-        self._set_before()
         self.estimate()
 
     def _mode(self, i):
         self.q_box.setVisible(i == 0)
         self.t_box.setVisible(i == 1)
-        self._timer.start()
-
-    BOX_W, BOX_H = 270, 170      # points on screen
-
-    def _detail_box(self, im: Image.Image) -> tuple[int, int, int, int]:
-        """The window with the most detail (where compression artefacts show), in image pixels."""
-        from PIL import ImageFilter, ImageStat
-        dpr = self.devicePixelRatioF()
-        w, h = round(self.BOX_W * dpr), round(self.BOX_H * dpr)
-        if im.width <= w or im.height <= h:
-            return (0, 0, min(w, im.width), min(h, im.height))
-        edges = im.convert("L").filter(ImageFilter.FIND_EDGES)
-        best, box = -1.0, (0, 0, w, h)
-        for gx in range(5):
-            for gy in range(5):
-                x = int((im.width - w) * gx / 4)
-                y = int((im.height - h) * gy / 4)
-                v = ImageStat.Stat(edges.crop((x, y, x + w, y + h))).mean[0]
-                if v > best:
-                    best, box = v, (x, y, x + w, y + h)
-        return box
-
-    def _crop_100(self, im: Image.Image) -> QPixmap:
-        if not hasattr(self, "_box"):
-            self._box = self._detail_box(self.pv)
-        pm = QPixmap.fromImage(qimage_from_pil(im.crop(self._box)))
-        pm.setDevicePixelRatio(self.devicePixelRatioF())
-        return pm
-
-    def _set_before(self):
-        self.before.setPixmap(self._crop_100(self.pv))
+        self.estimate()
 
     def _settings(self):
         side = self.SIDES[self.side.currentIndex()][1]
         target = imaging.lossy_target(self.path, self.webp.isChecked())
-        return side, target
+        limit = self.TARGETS[self.tgrp.checkedId()][1] if self.mode.checkedId() == 1 else None
+        return side, target, limit, self.q.value()
 
-    def estimate(self):
-        side, target = self._settings()
-        im = self.pv
-        # scale factor from preview pixels to output pixels
+    def estimate(self, *_):
+        """Something changed: approximate now, the real thing once the control rests."""
+        self._rev += 1
+        side, target, limit, q = self._settings()
+        small = self.small
         out_long = min(self.full_long, side) if side else self.full_long
-        px_ratio = (out_long / max(im.size)) ** 2
-        if self.mode.checkedId() == 1:
-            limit = self.TARGETS[self.tgrp.checkedId()][1]
-            q = self._quality_for(im, target, limit, px_ratio)
-            note = f"quality ≈ {q}"
-        else:
-            q = self.q.value()
-            note = ""
-        n = int(imaging.encode_size(im, target, q) * px_ratio)
-        buf = io.BytesIO()
-        if target == "PNG":
-            im.convert("RGBA").quantize(colors=max(16, min(256, int(q * 2.56)))).save(buf, "PNG")
-        else:
-            from .convert import save_image
-            save_image(im, buf, target, quality=q)
-        buf.seek(0)
-        try:
-            self.after.setPixmap(self._crop_100(Image.open(buf).convert("RGB")))
-        except Exception:
-            pass
-        orig1 = file_size(self.path)
-        if len(self.paths) > 1:
-            total = int(n * self.orig_total / max(1, orig1))
-            self.est.setText(f"{human_size(self.orig_total)}  →  ≈ {human_size(total)}")
-            n_cmp, o_cmp = total, self.orig_total
-        else:
-            self.est.setText(f"{human_size(orig1)}  →  ≈ {human_size(n)}")
-            n_cmp, o_cmp = n, orig1
-        pct = (1 - n_cmp / max(1, o_cmp)) * 100
-        fmt = target if target != "JPG" else "JPG"
+        px_ratio = (out_long / max(small.size)) ** 2
+
+        def job():
+            quality = self._quality_for(small, target, limit, px_ratio) if limit else q
+            data = imaging.encode(small, target, quality)
+            return qimage_from_pil(_decode(data)), int(len(data) * px_ratio), quality, target, False
+        self.quick.submit(job, self._rev)
+        self._settle.start()
+
+    def _start_exact(self):
+        side, target, limit, q = self._settings()
+        path = self.path
+
+        def job():
+            if self._full is None:
+                self._full = open_image(path)
+            im, quality = self._full, q
+            if side and max(im.size) > side:
+                im = im.copy()
+                im.thumbnail((side, side), Image.LANCZOS)
+            if limit:
+                quality, s2 = imaging.plan_target_size(im, target, limit)
+                if s2:
+                    im = im.copy()
+                    im.thumbnail((s2, s2), Image.LANCZOS)
+            data = imaging.encode(im, target, quality)
+            out = _decode(data)
+            if max(out.size) > PREVIEW:
+                out.thumbnail((PREVIEW, PREVIEW), Image.LANCZOS)
+            return qimage_from_pil(out), len(data), quality, target, True
+        self.exact.submit(job, self._rev)
+
+    def _show(self, rev, res):
+        img, n, quality, target, final = res
+        if rev != self._rev and final:
+            return                      # settings changed meanwhile
+        self.view.set_after(img)
+        many = len(self.paths) > 1
+        was = self.orig_total if many else self.orig1
+        now = int(n * self.orig_total / max(1, self.orig1)) if many else n
+        about = "" if final and not many else "≈ "
+        self.est.setText(f"{human_size(was)}  →  {about}{human_size(now)}")
+        pct = (1 - now / max(1, was)) * 100
+        note = f" · quality {quality}" if self.mode.checkedId() == 1 else ""
         if pct >= 1:
             theme.tone(self.saving, "good")
-            self.saving.setText(f"≈ {pct:.0f}% smaller · {fmt}" + (f" · {note}" if note else ""))
+            self.saving.setText(f"{about}{pct:.0f}% smaller · {target}{note}")
         else:
             theme.tone(self.saving, "warn")
-            self.saving.setText("Already well compressed — try a smaller size or WebP")
+            self.saving.setText("Already well compressed. Try smaller dimensions or WebP")
 
     @staticmethod
     def _quality_for(im, target, limit, px_ratio) -> int:
@@ -1360,54 +1702,70 @@ class CompressWindow(ToolWindow):
                 hi = q - 1
         return best
 
+    def closeEvent(self, e):
+        self._settle.stop()
+        self.quick.close()
+        self.exact.close()
+        super().closeEvent(e)
+
     def save(self):
-        side, target = self._settings()
+        side, target, limit, q = self._settings()
+        webp = self.webp.isChecked()
         paths = list(self.paths)
-        if self.mode.checkedId() == 1:
-            limit = self.TARGETS[self.tgrp.checkedId()][1]
+        if limit:
             label = self.TARGETS[self.tgrp.checkedId()][0]
 
             def work():
                 outs = []
                 for p in paths:
+                    tgt = imaging.lossy_target(p, webp)
                     im = open_image(p)
                     if side and max(im.size) > side:
                         im.thumbnail((side, side), Image.LANCZOS)
-                    q, s2 = imaging.plan_target_size(im, target, limit)
-                    outs.append(imaging.compress_to(p, q, min(x for x in (side, s2) if x) if (side or s2) else None, target))
+                    quality, s2 = imaging.plan_target_size(im, tgt, limit)
+                    outs.append(imaging.compress_to(p, quality, min((x for x in (side, s2) if x), default=None), tgt))
                 return outs
             self.run(work, "Compressing…", f"target {label}")
         else:
-            q = self.q.value()
-            self.run(lambda: [imaging.compress_to(p, q, side, target) for p in paths], "Compressing…", f"quality {q}")
+            self.run(lambda: [imaging.compress_to(p, q, side, imaging.lossy_target(p, webp)) for p in paths],
+                     "Compressing…", f"quality {q}")
+
+
+def _decode(data: bytes) -> Image.Image:
+    from .convert import normalise
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    return normalise(im)
 
 
 # ================================================================ RESIZE
 class ResizeWindow(ToolWindow):
     tool_name = "Resize"
-    PRESETS = [("25%", "pct", 25), ("50%", "pct", 50), ("75%", "pct", 75), ("3840", "long", 3840),
-               ("2560", "long", 2560), ("1920", "long", 1920), ("1280", "long", 1280), ("800", "long", 800)]
+    PRESETS = [("25%", "pct", 25), ("50%", "pct", 50), ("75%", "pct", 75), ("100%", "pct", 100),
+               ("3840", "long", 3840), ("2560", "long", 2560), ("1920", "long", 1920),
+               ("1280", "long", 1280), ("800", "long", 800)]
 
     def __init__(self, paths, notify):
-        super().__init__("Resize", paths, notify, size=(600, 380))
-        with Image.open(self.path) as im:
-            w, h = im.size
-            if im.getexif().get(0x0112, 1) in (5, 6, 7, 8):
-                w, h = h, w
-        self.orig = (w, h)
-        self.body.addWidget(section("Presets — percent or longest side in px"))
-        row, self.grp = toggle_row([p[0] for p in self.PRESETS], 1)
+        super().__init__("Resize", paths, notify, size=(820, 700))
+        self.orig = image_size(self.path)
+        self.view = ResizeView(qimage_from_pil(open_preview(self.path, PREVIEW)), self.orig)
+        self.view.resized.connect(self._dragged)
+        self.body.addWidget(self.view, 1)
+
+        row, self.grp = toggle_row([p[0] for p in self.PRESETS], 3)
         self.grp.idClicked.connect(self._preset)
+        for i, (_, mode, v) in enumerate(self.PRESETS):
+            self.grp.button(i).setToolTip(f"{v}% of the original" if mode == "pct" else f"Longest side {v} px")
         self.body.addLayout(row)
-        self.body.addWidget(section("Exact size"))
         er = QHBoxLayout()
         self.w = QSpinBox()
         self.h = QSpinBox()
         for s in (self.w, self.h):
-            s.setRange(1, 30000)
+            s.setRange(1, ResizeView.MAX_SIDE)
             s.setFixedWidth(100)
         self.lock = QCheckBox("Keep proportions")
         self.lock.setChecked(True)
+        self.lock.toggled.connect(self._locked)
         er.addWidget(QLabel("W"))
         er.addWidget(self.w)
         er.addWidget(QLabel("H"))
@@ -1416,52 +1774,87 @@ class ResizeWindow(ToolWindow):
         er.addSpacing(10)
         er.addWidget(self.lock)
         er.addStretch(1)
+        er.addWidget(tip("Corners scale · edges stretch · Shift: free corner"))
         self.body.addLayout(er)
-        self.out = QLabel()
-        self.out.setObjectName("big")
-        self.body.addWidget(self.out)
-        self.body.addStretch(1)
+        self.note = QLabel()
+        self.note.setObjectName("dim")
+        self.body.addWidget(self.note)
         label = "Resize" if len(self.paths) == 1 else f"Resize {len(self.paths)} files"
-        self.body.addLayout(self.footer(label, self.save))
+        self.body.addLayout(self.footer(label, self.save, self.reset))
         self.w.valueChanged.connect(lambda v: self._typed("w", v))
         self.h.valueChanged.connect(lambda v: self._typed("h", v))
-        self._preset(1)
+        self.reset()
 
-    def _set(self, w, h):
+    def reset(self):
+        self.lock.setChecked(True)
+        self.grp.button(3).setChecked(True)
+        self._preset(3)
+
+    def _show(self, w, h, from_view=False):
         for box, v in ((self.w, w), (self.h, h)):
             box.blockSignals(True)
             box.setValue(v)
             box.blockSignals(False)
-        self.out.setText(f"{dims_text(*self.orig)}  →  {dims_text(w, h)}")
+        if not from_view:
+            self.view.set_size(w, h)
+        bits = [f"{dims_text(*self.orig)}  →  {dims_text(w, h)} px"]
+        if w > self.orig[0] or h > self.orig[1]:
+            bits.append("larger than the original, so it will look softer")
+        if len(self.paths) > 1:
+            bits.append(f"the same change is applied to all {len(self.paths)} files")
+        self.note.setText("  ·  ".join(bits))
+        self.primary_btn.setEnabled((w, h) != self.orig or len(self.paths) > 1)
 
-    def _preset(self, i):
-        _, mode, val = self.PRESETS[i]
-        self.mode = (mode, val)
-        self._set(*imaging.resize_dims(self.orig, mode, val))
-
-    def _typed(self, which, v):
+    def _uncheck_preset(self):
         b = self.grp.checkedButton()
         if b:
             self.grp.setExclusive(False)
             b.setChecked(False)
             self.grp.setExclusive(True)
+
+    def _free(self, w, h):
+        """A size set by hand. Several files: each is scaled by the same factors."""
+        self.mode = (("exact", (w, h)) if len(self.paths) == 1
+                     else ("scale", (w / self.orig[0], h / self.orig[1])))
+
+    def _set_lock(self, on):
+        self.lock.blockSignals(True)
+        self.lock.setChecked(on)
+        self.lock.blockSignals(False)
+
+    def _locked(self, on):
+        if on:            # back to the original proportions, keeping the width
+            self._typed("w", self.w.value())
+
+    def _preset(self, i):
+        _, mode, val = self.PRESETS[i]
+        self.mode = (mode, val)
+        self._set_lock(True)
+        self._show(*imaging.resize_dims(self.orig, mode, val))
+
+    def _dragged(self, w, h, kept):
+        self._uncheck_preset()
+        if not kept:
+            self._set_lock(False)
+        self._free(w, h)
+        self._show(w, h, from_view=True)
+
+    def _typed(self, which, v):
+        self._uncheck_preset()
         if self.lock.isChecked():
             w, h = imaging.resize_dims(self.orig, which, v)
+            self.mode = (which, v)
         else:
             w, h = self.w.value(), self.h.value()
-        self.mode = (which, v) if self.lock.isChecked() else ("exact", (w, h))
-        self._set(w, h)
+            self._free(w, h)
+        self._show(w, h)
 
     def save(self):
         mode, val = self.mode
         paths = list(self.paths)
 
         def dims_for(p):
-            with Image.open(p) as im:
-                size = im.size if im.getexif().get(0x0112, 1) not in (5, 6, 7, 8) else im.size[::-1]
-            if mode == "exact":
-                return val
-            return imaging.resize_dims(size, mode, val)
+            return val if mode == "exact" else imaging.resize_dims(image_size(p), mode, val)
         self.run(lambda: [imaging.resize_image(p, dims_for(p)) for p in paths], "Resizing…")
 
 
